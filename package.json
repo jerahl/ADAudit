@@ -1,0 +1,21 @@
+{
+  "name": "ad-audit-pro",
+  "version": "1.0.0",
+  "description": "AD Audit Pro — consolidated Active Directory, Group Policy, and Microsoft 365 change auditing with real-time alerts",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node --no-warnings server/index.js",
+    "seed": "node --no-warnings server/seed.js",
+    "reset": "node --no-warnings server/reset.js",
+    "useradd": "node --no-warnings server/useradd.js",
+    "loadtest": "node --no-warnings scripts/loadtest.js",
+    "dev": "node --no-warnings --watch server/index.js"
+  },
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^11.10.0"
+  },
+  "license": "MIT"
+}

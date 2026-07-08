@@ -1,0 +1,127 @@
+<#
+.SYNOPSIS
+    AD Audit Pro event collector — reads Windows Security event logs on a
+    domain controller and forwards mapped audit events to the AD Audit Pro
+    ingestion API.
+
+.DESCRIPTION
+    Run on each domain controller (scheduled task, every 1-5 minutes).
+    Requires "Audit account management", "Audit logon events", and
+    "Audit directory service changes" to be enabled via Group Policy
+    (Advanced Audit Policy Configuration).
+
+    Tracks a bookmark file so each run only forwards new events.
+
+.EXAMPLE
+    .\Send-ADAuditEvents.ps1 -ServerUrl "http://adaudit.district.local:3000" -ApiKey "..."
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [string] $ServerUrl,
+    [string] $ApiKey = '',
+    [string] $BookmarkPath = "$env:ProgramData\ADAuditPro\bookmark.txt",
+    [int] $MaxEvents = 2000
+)
+
+$ErrorActionPreference = 'Stop'
+
+# Map Windows Security event IDs -> AD Audit Pro categories/actions
+$EventMap = @{
+    4720 = @{ category = 'change';   action = 'User Created' }
+    4722 = @{ category = 'change';   action = 'User Enabled' }
+    4725 = @{ category = 'change';   action = 'User Disabled' }
+    4726 = @{ category = 'change';   action = 'User Deleted' }
+    4738 = @{ category = 'change';   action = 'User Modified' }
+    4727 = @{ category = 'change';   action = 'Group Created' }
+    4731 = @{ category = 'change';   action = 'Group Created' }
+    4734 = @{ category = 'change';   action = 'Group Deleted' }
+    4735 = @{ category = 'change';   action = 'Group Modified' }
+    4728 = @{ category = 'change';   action = 'Group Member Added' }
+    4732 = @{ category = 'change';   action = 'Group Member Added' }
+    4756 = @{ category = 'change';   action = 'Group Member Added' }
+    4729 = @{ category = 'change';   action = 'Group Member Removed' }
+    4733 = @{ category = 'change';   action = 'Group Member Removed' }
+    4757 = @{ category = 'change';   action = 'Group Member Removed' }
+    4741 = @{ category = 'change';   action = 'Computer Created' }
+    4742 = @{ category = 'change';   action = 'Computer Modified' }
+    4743 = @{ category = 'change';   action = 'Computer Deleted' }
+    4624 = @{ category = 'logon';    action = 'Logon Success' }
+    4625 = @{ category = 'logon';    action = 'Logon Failed';        status = 'Failure' }
+    4634 = @{ category = 'logon';    action = 'Logoff' }
+    4647 = @{ category = 'logon';    action = 'Logoff' }
+    4740 = @{ category = 'logon';    action = 'Account Locked Out';  status = 'Failure' }
+    4723 = @{ category = 'password'; action = 'Password Changed' }
+    4724 = @{ category = 'password'; action = 'Password Reset' }
+    4767 = @{ category = 'password'; action = 'Account Unlocked' }
+}
+$LogonTypes = @{ '2' = 'Interactive'; '3' = 'Network'; '4' = 'Batch'; '5' = 'Service';
+                 '7' = 'Unlock'; '8' = 'NetworkCleartext'; '10' = 'RemoteInteractive'; '11' = 'CachedInteractive' }
+
+# --- bookmark: only forward events newer than the last run
+New-Item -ItemType Directory -Path (Split-Path $BookmarkPath) -Force | Out-Null
+$since = (Get-Date).AddMinutes(-15)
+if (Test-Path $BookmarkPath) {
+    try { $since = [datetime]::Parse((Get-Content $BookmarkPath -Raw).Trim()) } catch { }
+}
+
+$ids = @($EventMap.Keys)
+$events = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = $ids; StartTime = $since } `
+    -MaxEvents $MaxEvents -ErrorAction SilentlyContinue
+
+if (-not $events) { Write-Verbose 'No new events.'; return }
+
+function Get-EventDataMap([System.Diagnostics.Eventing.Reader.EventLogRecord] $e) {
+    $map = @{}
+    $xml = [xml]$e.ToXml()
+    foreach ($d in $xml.Event.EventData.Data) { if ($d.Name) { $map[$d.Name] = [string]$d.'#text' } }
+    return $map
+}
+
+$payload = foreach ($e in ($events | Sort-Object TimeCreated)) {
+    $m = $EventMap[[int]$e.Id]
+    $d = Get-EventDataMap $e
+    $details = @{}
+    if ($d['LogonType'])      { $details.logonType = $LogonTypes[$d['LogonType']]; if (-not $details.logonType) { $details.logonType = $d['LogonType'] } }
+    if ($d['IpAddress'] -and $d['IpAddress'] -ne '-') { $details.ip = $d['IpAddress'] }
+    if ($d['SubStatus'])      { $details.subStatus = $d['SubStatus'] }
+    if ($d['MemberName'])     { $details.member = $d['MemberName'] }
+    if ($d['DisplayName'] -and $d['DisplayName'] -ne '-') { $details.displayName = $d['DisplayName'] }
+
+    $target = if ($m.category -eq 'change' -and $d['TargetUserName'] -and $e.Id -in 4727,4728,4729,4731,4732,4733,4734,4735,4756,4757) { $d['TargetUserName'] }
+              elseif ($d['TargetUserName']) { $d['TargetUserName'] } else { $null }
+    $source = if ($d['WorkstationName'] -and $d['WorkstationName'] -ne '-') { $d['WorkstationName'] }
+              elseif ($e.Id -eq 4740 -and $d['TargetDomainName']) { $d['TargetDomainName'] }  # 4740: caller computer
+              elseif ($d['IpAddress'] -and $d['IpAddress'] -ne '-') { $d['IpAddress'] } else { $null }
+
+    @{
+        ts          = $e.TimeCreated.ToUniversalTime().ToString('o')
+        category    = $m.category
+        action      = $m.action
+        status      = if ($m.status) { $m.status } else { 'Success' }
+        actor       = if ($d['SubjectUserName'] -and $d['SubjectUserName'] -ne '-') { $d['SubjectUserName'] } else { $null }
+        target      = $target
+        target_type = if ($m.category -eq 'change' -and $e.Id -in 4727,4728,4729,4731,4732,4733,4734,4735,4756,4757) { 'Group' }
+                      elseif ($e.Id -in 4741,4742,4743) { 'Computer' } else { 'User' }
+        source      = $source
+        dc          = $env:COMPUTERNAME
+        event_id    = [int]$e.Id
+        details     = $details
+    }
+}
+
+$headers = @{ 'Content-Type' = 'application/json' }
+if ($ApiKey) { $headers['X-Api-Key'] = $ApiKey }
+
+# Send in batches of 500
+$batchSize = 500
+$list = @($payload)
+for ($i = 0; $i -lt $list.Count; $i += $batchSize) {
+    $batch = $list[$i..([Math]::Min($i + $batchSize - 1, $list.Count - 1))]
+    $body = @{ events = $batch } | ConvertTo-Json -Depth 6
+    Invoke-RestMethod -Uri "$ServerUrl/api/events" -Method Post -Headers $headers -Body $body | Out-Null
+}
+
+# Advance the bookmark to the newest event we forwarded
+($events | Sort-Object TimeCreated | Select-Object -Last 1).TimeCreated.AddSeconds(1).ToString('o') |
+    Set-Content -Path $BookmarkPath
+Write-Verbose "Forwarded $($list.Count) events."

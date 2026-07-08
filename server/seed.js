@@ -77,9 +77,11 @@ const workstations = [];
 for (let i = 0; i < 40; i++) workstations.push(`WS-${100 + i * 3}`);
 for (let i = 0; i < 12; i++) workstations.push(`LAPTOP-${200 + i * 5}`);
 
+// demo = 1 marks these as sample rows so "remove demo data" can delete only
+// seeded events and preserve anything a real collector ingested.
 const insertEvent = db.prepare(`
-  INSERT INTO events (ts, category, action, status, actor, target, target_type, source, dc, event_id, details)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  INSERT INTO events (ts, category, action, status, actor, target, target_type, source, dc, event_id, details, demo)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`);
 
 function add(ts, category, action, opts = {}) {
   insertEvent.run(

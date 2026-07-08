@@ -29,6 +29,10 @@ instead of hours.
   brute-force attacks, lockouts, GPO edits, Entra admin role grants, mailbox
   forwarding, mass deletions) plus custom rules with threshold conditions,
   delivered by email the moment they fire.
+- **Authentication & roles** — every page requires a login. Two roles:
+  **admin** (manage rules, settings, users, and data) and **auditor**
+  (read-only). Passwords are scrypt-hashed; sessions are server-side, stored
+  only as hashes, in httpOnly `SameSite=Lax` cookies.
 
 ## Quick start
 
@@ -48,8 +52,41 @@ On **Node.js 18 or 20**, run `npm install` first — it pulls in the
 npm install && npm run seed && npm start
 ```
 
-Open <http://localhost:3000>. To start fresh with new demo data:
-`SEED_FORCE=1 npm run seed`.
+Open <http://localhost:3000>. On first run the app prompts you to **create the
+administrator account** — after that, everyone signs in. To start fresh with new
+demo data: `SEED_FORCE=1 npm run seed`.
+
+## Accounts & access control
+
+- **First run**: the setup screen creates the first admin. Alternatively, create
+  accounts from the CLI (the first one defaults to admin):
+
+  ```bash
+  npm run useradd -- alice --admin                  # prompts nothing; prints a generated password
+  npm run useradd -- bob --role auditor --password 'a-strong-passphrase'
+  ```
+
+- **Roles**: **admin** can change rules, settings, users, and purge data;
+  **auditor** has read-only access to every view. Admins manage accounts under
+  **Users**; anyone can change their own password from the sidebar account menu.
+- **Sessions** last 12 hours and can be revoked by deleting the user. A failed-login
+  throttle locks an IP after repeated failures.
+- **Non-interactive bootstrap** (automation): set `ADAUDIT_ADMIN_USER` and
+  `ADAUDIT_ADMIN_PASSWORD`; an admin is created on startup if no users exist.
+
+## Removing demo data
+
+Seeded sample rows are tagged, so you can drop them while keeping anything a
+collector has ingested:
+
+- **In the UI**: **Settings → Data management → Remove demo data** (or *Remove
+  ALL data* to wipe everything).
+- **From the CLI**:
+
+  ```bash
+  npm run reset              # remove demo/sample data only, keep real events
+  npm run reset -- --all --yes   # wipe ALL events and triggered alerts
+  ```
 
 ## Architecture
 
@@ -58,10 +95,11 @@ collectors (PowerShell on each DC)             browser
         │  POST /api/events                       │
         ▼                                         ▼
 ┌──────────────────────────────────────────────────────┐
-│ server/index.js   dependency-free HTTP + JSON API    │
+│ server/index.js   HTTP + JSON API, cookie sessions   │
+│ server/auth.js    scrypt passwords, sessions, roles  │
 │ server/alerts.js  rule engine (fires on ingest)      │
 │ server/smtp.js    email delivery for alerts          │
-│ server/db.js      SQLite (node:sqlite, WAL)          │
+│ server/db.js      SQLite (node:sqlite / better-sqlite3) │
 └──────────────────────────────────────────────────────┘
         data/adaudit.db          public/  (SPA, no build step)
 ```
@@ -87,7 +125,9 @@ tables in the UI.
    The script maps Windows Security event IDs (4720, 4728, 4625, 4740, …) to
    normalized audit events, keeps a bookmark so nothing is sent twice, and
    batches POSTs to the API. Set the API key under **Settings → Event
-   ingestion**.
+   ingestion** — collectors authenticate with it via the `X-Api-Key` header, so
+   they never need a user account. (With no key set, only a signed-in operator
+   can post events.)
 
    Run the collector on **every domain controller** — each one reports
    independently under its own name. Ingestion is idempotent per DC: events
@@ -116,15 +156,22 @@ evaluated synchronously on ingest.
 
 ## API overview
 
+All endpoints require an authenticated session except `POST /api/events` (API
+key or session) and the auth endpoints. Admin-only routes are marked ★.
+
 | Endpoint | Description |
 |---|---|
+| `POST /api/auth/login` · `logout` · `me` | Session login/logout, current user |
+| `POST /api/auth/setup` | Create the first admin (first run only) |
 | `GET /api/summary` | Dashboard tiles + daily series |
-| `GET /api/events` | Search/filter with `category, q, action, actor, target, status, from, to, page, limit` |
-| `POST /api/events` | Ingest events (optional `X-Api-Key`) |
-| `GET/POST/PUT/DELETE /api/rules` | Alert rule management |
-| `GET /api/alerts`, `POST /api/alerts/:id/ack` | Triggered alerts |
+| `GET /api/events` | Search/filter with `category, q, action, actor, target, status, dc, from, to, page, limit` |
+| `POST /api/events` | Ingest events (`X-Api-Key` or session) |
+| `DELETE /api/events?scope=demo\|all` ★ | Purge demo or all data |
+| `GET /api/rules` · `POST/PUT/DELETE` ★ | Alert rule management |
+| `GET /api/alerts` · `POST /api/alerts/:id/ack` ★ | Triggered alerts |
 | `GET /api/reports/passwords` | Password summary report |
-| `GET/PUT /api/settings` | SMTP + ingestion settings |
+| `GET /api/settings` · `PUT` ★ | SMTP + ingestion settings |
+| `GET/POST/PUT/DELETE /api/users` ★ | Operator account management |
 
 ## Email alerts
 
@@ -133,7 +180,42 @@ port 465; `AUTH LOGIN` supported). Each rule can override the default recipient.
 Alerts always appear in the in-app **Alerts** view regardless of email
 configuration.
 
+## Production hardening (Linux)
+
+`deploy/harden.sh` deploys the app as a hardened systemd service. By default it
+performs only application-level hardening (nothing that can lock you out of the
+box):
+
+```bash
+sudo deploy/harden.sh                 # dedicated user, sandboxed service, tight perms, admin bootstrap
+sudo deploy/harden.sh --dry-run       # preview every action first
+```
+
+It creates a locked `adauditpro` system user, installs the app to
+`/opt/adauditpro` (data dir `700`, database `600`), writes a `640` secrets file
+with a generated ingest key, installs a sandboxed unit
+([`deploy/adauditpro.service`](deploy/adauditpro.service): `ProtectSystem=strict`,
+no capabilities, `SystemCallFilter=@system-service`, localhost-only bind), and
+bootstraps the admin account.
+
+Host-level changes that could disrupt access are **opt-in**:
+
+```bash
+sudo deploy/harden.sh \
+  --firewall \                        # ufw: allow only SSH + 80/443
+  --ssh \                             # disable SSH root login + password auth (keep a key!)
+  --auto-updates \                    # unattended security upgrades
+  --nginx adaudit.yourdomain.example  # install the TLS reverse-proxy vhost
+```
+
+The app binds to `127.0.0.1` only; terminate TLS at nginx
+([`deploy/nginx-adauditpro.conf`](deploy/nginx-adauditpro.conf) — HSTS, CSP,
+login rate-limiting). When behind the proxy the service runs with
+`ADAUDIT_TRUST_PROXY=1` (real client IPs from `X-Forwarded-For`) and
+`ADAUDIT_REQUIRE_HTTPS=1`.
+
 ## Notes
 
 - All demo data is fictional (`district.local`).
-- The database lives in `data/adaudit.db`; delete it to reset everything.
+- The database lives in `data/adaudit.db`; delete it to reset everything
+  (accounts and sessions live there too).

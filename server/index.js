@@ -1,15 +1,18 @@
 'use strict';
-// AD Audit Pro — dependency-free HTTP server + JSON API.
+// AD Audit Pro — HTTP server + JSON API with cookie-session authentication.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const { db, getSetting, setSetting } = require('./db');
 const { evaluateEvent, ensureBuiltinRules } = require('./alerts');
 const { sendMail } = require('./smtp');
+const auth = require('./auth');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const CATEGORIES = ['change', 'logon', 'password', 'gpo', 'cloud'];
+const TRUST_PROXY = process.env.ADAUDIT_TRUST_PROXY === '1' || process.env.ADAUDIT_TRUST_PROXY === 'true';
+const REQUIRE_HTTPS = process.env.ADAUDIT_REQUIRE_HTTPS === '1' || process.env.ADAUDIT_REQUIRE_HTTPS === 'true';
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
@@ -17,6 +20,26 @@ const MIME = {
 };
 
 ensureBuiltinRules();
+
+// ---------------------------------------------------------- auth context
+function clientIp(req) {
+  if (TRUST_PROXY && req.headers['x-forwarded-for']) {
+    return req.headers['x-forwarded-for'].split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function isSecure(req) {
+  if (req.socket.encrypted) return true;
+  if (TRUST_PROXY && req.headers['x-forwarded-proto']) {
+    return req.headers['x-forwarded-proto'].split(',')[0].trim() === 'https';
+  }
+  return false;
+}
+
+function isJsonRequest(req) {
+  return /^application\/json\b/i.test(req.headers['content-type'] || '');
+}
 
 // ------------------------------------------------------------------ helpers
 function json(res, code, data) {
@@ -105,13 +128,125 @@ function ingestOne(ev) {
 }
 
 // ------------------------------------------------------------------ routes
+// authLevel: 'user' (any logged-in operator, default), 'admin', or 'public'.
 const routes = [];
-function route(method, pattern, handler) {
-  // pattern like '/api/events/:id'
+function route(method, pattern, handler, authLevel = 'user') {
   const keys = [];
   const regex = new RegExp('^' + pattern.replace(/:[^/]+/g, (m) => { keys.push(m.slice(1)); return '([^/]+)'; }) + '$');
-  routes.push({ method, regex, keys, handler });
+  routes.push({ method, regex, keys, handler, authLevel });
 }
+
+function setSessionCookie(req, res, token, maxAgeSec) {
+  res.setHeader('Set-Cookie', auth.sessionCookie(token, { secure: isSecure(req), maxAgeSec }));
+}
+function clearSessionCookie(req, res) {
+  res.setHeader('Set-Cookie', auth.sessionCookie('', { secure: isSecure(req), maxAgeSec: 0 }));
+}
+
+// ------------------------------------------------------------------ auth routes
+route('GET', '/api/auth/me', (req, res) => {
+  json(res, 200, {
+    user: req.user || null,
+    needsSetup: auth.countUsers() === 0,
+    secure: isSecure(req),
+    requireHttps: REQUIRE_HTTPS,
+  });
+}, 'public');
+
+route('POST', '/api/auth/setup', async (req, res) => {
+  if (auth.countUsers() > 0) return json(res, 403, { error: 'Setup already completed' });
+  const b = await readBody(req);
+  try {
+    const user = auth.createUser(b.username, b.password, 'admin');
+    const token = auth.createSession(user.id, clientIp(req));
+    setSessionCookie(req, res, token, Math.floor(auth.SESSION_TTL_MS / 1000));
+    json(res, 201, { user: { id: user.id, username: user.username, role: user.role } });
+  } catch (e) {
+    json(res, 400, { error: e.message });
+  }
+}, 'public');
+
+route('POST', '/api/auth/login', async (req, res) => {
+  const ip = clientIp(req);
+  const wait = auth.loginBlocked(ip);
+  if (wait) return json(res, 429, { error: `Too many attempts. Try again in ${Math.ceil(wait / 60)} min.` });
+  const b = await readBody(req);
+  const user = auth.getUserByUsername(String(b.username || '').trim());
+  if (!user || !auth.verifyPassword(String(b.password || ''), user.password_hash)) {
+    auth.recordFailure(ip);
+    return json(res, 401, { error: 'Invalid username or password' });
+  }
+  auth.recordSuccess(ip);
+  const token = auth.createSession(user.id, ip);
+  setSessionCookie(req, res, token, Math.floor(auth.SESSION_TTL_MS / 1000));
+  json(res, 200, { user: { id: user.id, username: user.username, role: user.role } });
+}, 'public');
+
+route('POST', '/api/auth/logout', (req, res) => {
+  auth.destroySession(req.sessionToken);
+  clearSessionCookie(req, res);
+  json(res, 200, { ok: true });
+});
+
+route('POST', '/api/auth/password', async (req, res) => {
+  const b = await readBody(req);
+  const me = auth.getUserById(req.user.id);
+  if (!auth.verifyPassword(String(b.current || ''), me.password_hash)) {
+    return json(res, 400, { error: 'Current password is incorrect' });
+  }
+  try {
+    auth.setPassword(me.id, b.password);
+    json(res, 200, { ok: true });
+  } catch (e) {
+    json(res, 400, { error: e.message });
+  }
+});
+
+// ------------------------------------------------------------------ users (admin)
+route('GET', '/api/users', (req, res) => {
+  json(res, 200, { users: auth.listUsers() });
+}, 'admin');
+
+route('POST', '/api/users', async (req, res) => {
+  const b = await readBody(req);
+  try {
+    const user = auth.createUser(b.username, b.password, b.role);
+    json(res, 201, { id: user.id });
+  } catch (e) {
+    json(res, 400, { error: e.message });
+  }
+}, 'admin');
+
+route('PUT', '/api/users/:id', async (req, res, q, p) => {
+  const target = auth.getUserById(parseInt(p.id, 10));
+  if (!target) return json(res, 404, { error: 'User not found' });
+  const b = await readBody(req);
+  try {
+    if (b.role !== undefined && b.role !== target.role) {
+      // Don't allow removing the last admin.
+      if (target.role === 'admin' && b.role !== 'admin' && auth.countAdmins() <= 1) {
+        return json(res, 400, { error: 'Cannot demote the last administrator' });
+      }
+      auth.setRole(target.id, b.role);
+    }
+    if (b.password) auth.setPassword(target.id, b.password);
+    json(res, 200, { ok: true });
+  } catch (e) {
+    json(res, 400, { error: e.message });
+  }
+}, 'admin');
+
+route('DELETE', '/api/users/:id', (req, res, q, p) => {
+  const target = auth.getUserById(parseInt(p.id, 10));
+  if (!target) return json(res, 404, { error: 'User not found' });
+  if (target.id === req.user.id) return json(res, 400, { error: 'You cannot delete your own account' });
+  if (target.role === 'admin' && auth.countAdmins() <= 1) {
+    return json(res, 400, { error: 'Cannot delete the last administrator' });
+  }
+  auth.destroyUserSessions(target.id);
+  auth.deleteUser(target.id);
+  json(res, 200, { ok: true });
+}, 'admin');
 
 // --- summary / dashboard
 route('GET', '/api/summary', (req, res, q) => {
@@ -178,10 +313,14 @@ route('GET', '/api/events/:id', (req, res, q, p) => {
   json(res, 200, parseEvent(row));
 });
 
+// Ingestion authenticates with the ingest API key (collectors) OR a logged-in
+// session (manual/testing). Marked public so the key path works without a
+// cookie; the check is enforced here.
 route('POST', '/api/events', async (req, res) => {
   const requiredKey = getSetting('ingest_key') || process.env.INGEST_KEY || '';
-  if (requiredKey && req.headers['x-api-key'] !== requiredKey) {
-    return json(res, 401, { error: 'Invalid or missing X-Api-Key' });
+  const keyOk = requiredKey ? req.headers['x-api-key'] === requiredKey : false;
+  if (!keyOk && !req.user) {
+    return json(res, 401, { error: requiredKey ? 'Invalid or missing X-Api-Key' : 'Authentication or X-Api-Key required' });
   }
   const body = await readBody(req);
   const list = Array.isArray(body) ? body : Array.isArray(body.events) ? body.events : [body];
@@ -237,7 +376,7 @@ route('POST', '/api/rules', async (req, res) => {
         b.enabled === false ? 0 : 1, JSON.stringify(cond), String(b.notify_email || '').slice(0, 200),
         new Date().toISOString());
   json(res, 201, { id: Number(r.lastInsertRowid) });
-});
+}, 'admin');
 
 route('PUT', '/api/rules/:id', async (req, res, q, p) => {
   const rule = db.prepare('SELECT * FROM alert_rules WHERE id = ?').get(parseInt(p.id, 10));
@@ -254,7 +393,7 @@ route('PUT', '/api/rules/:id', async (req, res, q, p) => {
   db.prepare(`UPDATE alert_rules SET name=?, description=?, severity=?, enabled=?, conditions=?, notify_email=? WHERE id=?`)
     .run(updates.name, updates.description, updates.severity, updates.enabled, updates.conditions, updates.notify_email, rule.id);
   json(res, 200, { ok: true });
-});
+}, 'admin');
 
 route('DELETE', '/api/rules/:id', (req, res, q, p) => {
   const rule = db.prepare('SELECT * FROM alert_rules WHERE id = ?').get(parseInt(p.id, 10));
@@ -262,7 +401,7 @@ route('DELETE', '/api/rules/:id', (req, res, q, p) => {
   if (rule.builtin) return json(res, 400, { error: 'Built-in rules cannot be deleted — disable them instead' });
   db.prepare('DELETE FROM alert_rules WHERE id = ?').run(rule.id);
   json(res, 200, { ok: true });
-});
+}, 'admin');
 
 // --- triggered alerts
 route('GET', '/api/alerts', (req, res, q) => {
@@ -281,12 +420,12 @@ route('GET', '/api/alerts', (req, res, q) => {
 route('POST', '/api/alerts/:id/ack', (req, res, q, p) => {
   db.prepare('UPDATE alerts SET acknowledged = 1 WHERE id = ?').run(parseInt(p.id, 10));
   json(res, 200, { ok: true });
-});
+}, 'admin');
 
 route('POST', '/api/alerts/ack-all', (req, res) => {
   const r = db.prepare('UPDATE alerts SET acknowledged = 1 WHERE acknowledged = 0').run();
   json(res, 200, { acknowledged: r.changes });
-});
+}, 'admin');
 
 // --- reports
 route('GET', '/api/reports/passwords', (req, res, q) => {
@@ -326,6 +465,8 @@ route('GET', '/api/settings', (req, res) => {
   const out = {};
   for (const k of SETTING_KEYS) out[k] = getSetting(k);
   out.smtp_pass_set = !!getSetting('smtp_pass');
+  out.demoEvents = db.prepare('SELECT COUNT(*) AS n FROM events WHERE demo = 1').get().n;
+  out.realEvents = db.prepare('SELECT COUNT(*) AS n FROM events WHERE demo = 0').get().n;
   json(res, 200, out);
 });
 
@@ -334,7 +475,7 @@ route('PUT', '/api/settings', async (req, res) => {
   for (const k of SETTING_KEYS) if (b[k] !== undefined) setSetting(k, b[k]);
   if (b.smtp_pass !== undefined && b.smtp_pass !== '') setSetting('smtp_pass', b.smtp_pass);
   json(res, 200, { ok: true });
-});
+}, 'admin');
 
 route('POST', '/api/settings/test-email', async (req, res) => {
   const to = getSetting('alert_email');
@@ -345,7 +486,31 @@ route('POST', '/api/settings/test-email', async (req, res) => {
   } catch (e) {
     json(res, 502, { error: `SMTP delivery failed: ${e.message}` });
   }
-});
+}, 'admin');
+
+// Purge data. scope=demo (default) removes only seeded sample rows and keeps
+// real collector events; scope=all wipes every event and triggered alert.
+route('DELETE', '/api/events', (req, res, q) => {
+  const scope = q.get('scope') === 'all' ? 'all' : 'demo';
+  let removed;
+  db.exec('BEGIN');
+  try {
+    if (scope === 'all') {
+      removed = db.prepare('SELECT COUNT(*) AS n FROM events').get().n;
+      db.exec('DELETE FROM events; DELETE FROM alerts;');
+    } else {
+      removed = db.prepare('SELECT COUNT(*) AS n FROM events WHERE demo = 1').get().n;
+      // Drop alerts that referenced demo events; keep alerts tied to real data.
+      db.prepare('DELETE FROM alerts WHERE event_ref IN (SELECT id FROM events WHERE demo = 1)').run();
+      db.prepare('DELETE FROM events WHERE demo = 1').run();
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+  json(res, 200, { scope, removed });
+}, 'admin');
 
 // ------------------------------------------------------------------ server
 function serveStatic(req, res, pathname) {
@@ -370,13 +535,38 @@ function serveStatic(req, res, pathname) {
   });
 }
 
+const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   try {
+    // Resolve the session (if any) once per request.
+    const cookies = auth.parseCookies(req.headers.cookie);
+    req.sessionToken = cookies[auth.COOKIE_NAME] || '';
+    req.user = auth.resolveSession(req.sessionToken);
+
     for (const r of routes) {
       if (r.method !== req.method) continue;
       const m = url.pathname.match(r.regex);
       if (!m) continue;
+
+      // CSRF mitigation: state-changing requests must be JSON. A cross-site
+      // form post cannot set application/json without a CORS preflight, which
+      // the same-origin policy blocks. Combined with the SameSite=Lax cookie.
+      // The ingest route is exempt so header-less key auth from collectors that
+      // do set JSON still works; it carries no ambient cookie authority anyway.
+      if (MUTATING.has(req.method) && !isJsonRequest(req)) {
+        return json(res, 415, { error: 'Content-Type must be application/json' });
+      }
+
+      // Enforce auth level.
+      if (r.authLevel !== 'public') {
+        if (!req.user) return json(res, 401, { error: 'Authentication required' });
+        if (r.authLevel === 'admin' && req.user.role !== 'admin') {
+          return json(res, 403, { error: 'Administrator access required' });
+        }
+      }
+
       const params = {};
       r.keys.forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1]); });
       await r.handler(req, res, url.searchParams, params);
@@ -389,8 +579,31 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Optional non-interactive admin bootstrap (used by the systemd/hardening
+// setup). Creates the first admin only if no users exist yet.
+function bootstrapAdmin() {
+  if (auth.countUsers() > 0) return;
+  const user = process.env.ADAUDIT_ADMIN_USER;
+  const pass = process.env.ADAUDIT_ADMIN_PASSWORD;
+  if (user && pass) {
+    try {
+      auth.createUser(user, pass, 'admin');
+      console.log(`Bootstrapped admin account "${user}" from environment.`);
+    } catch (e) {
+      console.error(`Admin bootstrap failed: ${e.message}`);
+    }
+  }
+}
+
+bootstrapAdmin();
+auth.cleanupSessions();
+setInterval(() => auth.cleanupSessions(), 60 * 60 * 1000).unref();
+
 server.listen(PORT, () => {
   console.log(`AD Audit Pro listening on http://localhost:${PORT}`);
+  if (auth.countUsers() === 0) {
+    console.log('First run — open the app to create the administrator account, or run `npm run useradd`.');
+  }
   const n = db.prepare('SELECT COUNT(*) AS n FROM events').get().n;
   if (n === 0) console.log('No events yet — run `npm run seed` for demo data, or point a collector at POST /api/events');
 });

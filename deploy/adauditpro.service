@@ -1,0 +1,50 @@
+[Unit]
+Description=AD Audit Pro — Active Directory audit console
+Documentation=https://github.com/jerahl/ADAudit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=adauditpro
+Group=adauditpro
+WorkingDirectory=/opt/adauditpro
+EnvironmentFile=/etc/adauditpro/adauditpro.env
+ExecStart=/usr/bin/node --no-warnings server/index.js
+Restart=on-failure
+RestartSec=3
+
+# --- Sandboxing -----------------------------------------------------------
+# The app listens on a high port (>1024) bound to localhost, so it needs no
+# capabilities at all. Everything below shrinks the blast radius of a compromise.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Read-only view of the OS; only the data directory is writable.
+ProtectSystem=strict
+ReadWritePaths=/opt/adauditpro/data
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectClock=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+UMask=0077
+# Note: MemoryDenyWriteExecute is intentionally NOT set — the V8 JIT needs W^X
+# pages and would crash under it.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

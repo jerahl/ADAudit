@@ -8,13 +8,24 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
     ...opts,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
+  if (!res.ok) {
+    // Session expired or lost mid-session → bounce to the login screen.
+    if (res.status === 401 && SESSION.user) { SESSION.user = null; boot(); }
+    const err = new Error(data.error || `${res.status} ${res.statusText}`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
+
+// Current signed-in operator; null until /api/auth/me resolves.
+const SESSION = { user: null };
+const isAdmin = () => SESSION.user && SESSION.user.role === 'admin';
 
 const dtFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const dayFmt = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
@@ -66,6 +77,9 @@ const ICONS = {
   settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1-1.6 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.6-1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3h0a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5h0a1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9v0a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/></svg>',
 };
 
+ICONS.users = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"/></svg>';
+
+// [key, label, icon, adminOnly]
 const PAGES = [
   ['dashboard', 'Dashboard', ICONS.dashboard],
   ['changes', 'Change Timeline', ICONS.change],
@@ -74,21 +88,35 @@ const PAGES = [
   ['gpo', 'Group Policy', ICONS.gpo],
   ['cloud', 'Entra ID & M365', ICONS.cloud],
   ['alerts', 'Alerts', ICONS.alerts],
-  ['settings', 'Settings', ICONS.settings],
+  ['users', 'Users', ICONS.users, true],
+  ['settings', 'Settings', ICONS.settings, true],
 ];
 
 // ---------------------------------------------------------------- shell
 function renderSidebar(active) {
+  const pages = PAGES.filter(([, , , adminOnly]) => !adminOnly || isAdmin());
+  const u = SESSION.user || { username: '—', role: '' };
+  const initials = u.username.slice(0, 2).toUpperCase();
   $('#sidebar').innerHTML = `
     <div class="brand">
       <div class="brand-mark">AD</div>
       <div><div class="brand-name">AD Audit Pro</div><div class="brand-sub">district.local</div></div>
     </div>
-    ${PAGES.map(([key, label, icon]) => `
+    ${pages.map(([key, label, icon]) => `
       <button class="nav-item ${key === active ? 'active' : ''}" data-page="${key}">
         ${icon}<span>${label}</span>${key === 'alerts' ? '<span class="nav-badge" id="alert-badge" hidden></span>' : ''}
       </button>`).join('')}
     <div class="sidebar-footer">
+      <div class="user-box">
+        <div class="user-ava">${esc(initials)}</div>
+        <div class="user-meta">
+          <div class="user-name" title="${esc(u.username)}">${esc(u.username)}</div>
+          <div class="user-role">${esc(u.role)}</div>
+        </div>
+        <button class="icon-btn" id="user-menu-btn" title="Account" aria-label="Account">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>
+        </button>
+      </div>
       <button class="theme-toggle" id="theme-toggle">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4l1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
         <span>Toggle theme</span>
@@ -102,10 +130,48 @@ function renderSidebar(active) {
     localStorage.setItem('adap-theme', cur);
     render(); // charts re-read palette vars
   });
+  $('#user-menu-btn').addEventListener('click', accountMenu);
   refreshAlertBadge();
 }
 
+function accountMenu() {
+  const wrap = document.createElement('div');
+  wrap.className = 'modal-backdrop';
+  wrap.innerHTML = `<div class="modal" style="width:420px">
+    <h2>Account</h2>
+    <p class="card-sub">Signed in as <strong>${esc(SESSION.user.username)}</strong> (${esc(SESSION.user.role)}).</p>
+    <div class="form">
+      <label>Current password<input id="ac-current" type="password" autocomplete="current-password" /></label>
+      <label>New password <span class="hint">at least 12 characters</span><input id="ac-new" type="password" autocomplete="new-password" /></label>
+      <label>Confirm new password<input id="ac-confirm" type="password" autocomplete="new-password" /></label>
+    </div>
+    <div class="actions">
+      <button class="btn btn-danger" id="ac-logout">Sign out</button>
+      <span class="spacer" style="flex:1"></span>
+      <button class="btn" id="ac-cancel">Cancel</button>
+      <button class="btn btn-primary" id="ac-save">Change password</button>
+    </div>
+  </div>`;
+  document.body.appendChild(wrap);
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) wrap.remove(); });
+  $('#ac-cancel', wrap).addEventListener('click', () => wrap.remove());
+  $('#ac-logout', wrap).addEventListener('click', async () => {
+    await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    SESSION.user = null; wrap.remove(); boot();
+  });
+  $('#ac-save', wrap).addEventListener('click', async () => {
+    const current = $('#ac-current', wrap).value;
+    const password = $('#ac-new', wrap).value;
+    if (password !== $('#ac-confirm', wrap).value) return toast('New passwords do not match', false);
+    try {
+      await api('/api/auth/password', { method: 'POST', body: { current, password } });
+      wrap.remove(); toast('Password changed');
+    } catch (e) { toast(e.message, false); }
+  });
+}
+
 async function refreshAlertBadge() {
+  if (!SESSION.user) return;
   try {
     const { openCount } = await api('/api/alerts?limit=1');
     const b = $('#alert-badge');
@@ -473,14 +539,15 @@ async function pageAlerts(main, tab = 'triggered') {
 
 async function renderTriggered(body) {
   const { alerts } = await api('/api/alerts?limit=200');
+  const admin = isAdmin();
   body.innerHTML = `
     <div class="filters">
       <span class="count-note">${alerts.filter((a) => !a.acknowledged).length} open · ${alerts.length} total shown</span>
       <span class="spacer"></span>
-      <button class="btn btn-sm" id="ack-all">Acknowledge all</button>
+      ${admin ? '<button class="btn btn-sm" id="ack-all">Acknowledge all</button>' : ''}
     </div>
     <div class="card" id="alert-list"></div>`;
-  $('#ack-all').addEventListener('click', async () => {
+  if (admin) $('#ack-all').addEventListener('click', async () => {
     await api('/api/alerts/ack-all', { method: 'POST' });
     refreshAlertBadge(); renderTriggered(body);
   });
@@ -491,7 +558,7 @@ async function renderTriggered(body) {
         <div>${esc(a.message)}</div>
         <div class="meta">${fmtTs(a.ts)} · ${relTime(a.ts)} · rule: ${esc(a.rule_name)}${a.email_status ? ` · email: ${esc(a.email_status)}` : ''}</div>
       </div>
-      ${a.acknowledged ? '' : `<button class="btn btn-sm" data-ack="${a.id}">Acknowledge</button>`}
+      ${admin && !a.acknowledged ? `<button class="btn btn-sm" data-ack="${a.id}">Acknowledge</button>` : ''}
     </div>`).join('') : '<div class="empty">No alerts have fired.</div>';
   body.querySelectorAll('[data-ack]').forEach((b) => b.addEventListener('click', async () => {
     await api(`/api/alerts/${b.dataset.ack}/ack`, { method: 'POST' });
@@ -513,25 +580,27 @@ function describeConditions(c) {
 
 async function renderRules(body) {
   const { rules } = await api('/api/rules');
+  const admin = isAdmin();
   body.innerHTML = `
     <div class="filters">
       <span class="count-note">${rules.length} rules · ${rules.filter((r) => r.enabled).length} enabled</span>
       <span class="spacer"></span>
-      <button class="btn btn-primary btn-sm" id="new-rule">＋ New rule</button>
+      ${admin ? '<button class="btn btn-primary btn-sm" id="new-rule">＋ New rule</button>' : ''}
     </div>
     <div class="card" style="padding:6px 12px"><table class="tbl"><thead>
       <tr><th style="width:46px">On</th><th>Rule</th><th>Conditions</th><th>Severity</th><th>Email</th><th></th></tr></thead>
       <tbody>${rules.map((r) => `
         <tr>
-          <td><label class="toggle"><input type="checkbox" data-toggle="${r.id}" ${r.enabled ? 'checked' : ''}><span class="slider"></span></label></td>
+          <td><label class="toggle"><input type="checkbox" data-toggle="${r.id}" ${r.enabled ? 'checked' : ''} ${admin ? '' : 'disabled'}><span class="slider"></span></label></td>
           <td><strong>${esc(r.name)}</strong>${r.builtin ? ' <span class="chip" style="font-size:10.5px">built-in</span>' : ''}<br>
               <span style="color:var(--muted);font-size:12px">${esc(r.description)}</span></td>
           <td style="font-size:12px;color:var(--ink-2)">${esc(describeConditions(r.conditions))}</td>
           <td><span class="sev sev-${r.severity}">${r.severity}</span></td>
           <td class="mono" style="font-size:11.5px">${esc(r.notify_email || 'default')}</td>
-          <td>${r.builtin ? '' : `<button class="btn btn-sm btn-danger" data-del="${r.id}">Delete</button>`}</td>
+          <td>${admin && !r.builtin ? `<button class="btn btn-sm btn-danger" data-del="${r.id}">Delete</button>` : ''}</td>
         </tr>`).join('')}
       </tbody></table></div>`;
+  if (!admin) return; // auditors get a read-only view
   body.querySelectorAll('[data-toggle]').forEach((t) => t.addEventListener('change', async () => {
     await api(`/api/rules/${t.dataset.toggle}`, { method: 'PUT', body: { enabled: t.checked } });
     toast(t.checked ? 'Rule enabled' : 'Rule disabled');
@@ -627,9 +696,9 @@ async function pageSettings(main) {
         </div>
       </div>
     </div>
-    <div class="card mt"><h3>Event ingestion</h3><p class="card-sub">Collectors push events to this server. Optionally require an API key.</p>
+    <div class="card mt"><h3>Event ingestion</h3><p class="card-sub">Collectors push events to this server, authenticating with an API key.</p>
       <div class="form">
-        <label>Ingest API key <span class="hint">empty = no key required. Collectors send it as the X-Api-Key header.</span>
+        <label>Ingest API key <span class="hint">collectors send this as the X-Api-Key header. If empty, only a signed-in operator can post events — set a key so headless collectors can authenticate.</span>
           <input id="s-key" value="${esc(s.ingest_key)}" placeholder="generate any long random string" /></label>
       </div>
       <p class="card-sub mt">Push events with a simple POST — see <code class="inline">collectors/Send-ADAuditEvents.ps1</code> for a ready-made Windows collector:</p>
@@ -638,7 +707,27 @@ async function pageSettings(main) {
   -d '{"category":"change","action":"User Modified","actor":"admin1","target":"jdoe",
        "source":"WS-101","dc":"DC01","event_id":4738,
        "details":{"changes":[{"attribute":"title","before":"Analyst","after":"Manager"}]}}'</pre>
+    </div>
+    <div class="card mt"><h3>Data management</h3><p class="card-sub">The database holds
+      <strong>${s.demoEvents.toLocaleString()}</strong> demo events and
+      <strong>${s.realEvents.toLocaleString()}</strong> real events.</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="btn" id="s-purge-demo" ${s.demoEvents === 0 ? 'disabled' : ''}>Remove demo data</button>
+        <button class="btn btn-danger" id="s-purge-all">Remove ALL data</button>
+      </div>
+      <p class="card-sub mt">“Remove demo data” deletes only the seeded sample events and keeps everything a collector has ingested. “Remove ALL data” wipes every event and triggered alert — use it to hand a clean system to production.</p>
     </div>`;
+  $('#s-purge-demo').addEventListener('click', async () => {
+    if (!confirm(`Remove ${s.demoEvents.toLocaleString()} demo events? Real collector data is kept.`)) return;
+    try { const r = await api('/api/events?scope=demo', { method: 'DELETE' }); toast(`Removed ${r.removed.toLocaleString()} demo events`); pageSettings(main); }
+    catch (e) { toast(e.message, false); }
+  });
+  $('#s-purge-all').addEventListener('click', async () => {
+    if (!confirm('Remove ALL events and alerts? This cannot be undone.')) return;
+    if (!confirm('Really wipe everything? Type OK on the next prompt.') || prompt('Type DELETE to confirm wiping all data:') !== 'DELETE') return;
+    try { const r = await api('/api/events?scope=all', { method: 'DELETE' }); toast(`Removed ${r.removed.toLocaleString()} events`); pageSettings(main); }
+    catch (e) { toast(e.message, false); }
+  });
   $('#s-save').addEventListener('click', async () => {
     const body = {
       alert_email: $('#s-email').value.trim(), smtp_host: $('#s-host').value.trim(),
@@ -656,17 +745,113 @@ async function pageSettings(main) {
   });
 }
 
+// ------------------------------------------------------------------- users
+async function pageUsers(main) {
+  const { users } = await api('/api/users');
+  main.innerHTML = pageHead('Users', 'Operator accounts for the web console. Admins manage rules, settings, and data; auditors have read-only access.') + `
+    <div class="filters">
+      <span class="count-note">${users.length} account${users.length === 1 ? '' : 's'}</span>
+      <span class="spacer"></span>
+      <button class="btn btn-primary btn-sm" id="new-user">＋ New user</button>
+    </div>
+    <div class="card" style="padding:6px 12px"><table class="tbl"><thead>
+      <tr><th>Username</th><th>Role</th><th>Created</th><th>Last login</th><th></th></tr></thead>
+      <tbody>${users.map((u) => `
+        <tr>
+          <td class="mono"><strong>${esc(u.username)}</strong>${u.id === SESSION.user.id ? ' <span class="chip" style="font-size:10.5px">you</span>' : ''}</td>
+          <td>
+            <select data-role="${u.id}" class="inline-select">
+              <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>admin</option>
+              <option value="auditor" ${u.role === 'auditor' ? 'selected' : ''}>auditor</option>
+            </select>
+          </td>
+          <td class="ts">${fmtTs(u.created_at)}</td>
+          <td class="ts">${u.last_login ? fmtTs(u.last_login) + ' · ' + relTime(u.last_login) : '—'}</td>
+          <td style="white-space:nowrap">
+            <button class="btn btn-sm" data-pw="${u.id}" data-name="${esc(u.username)}">Reset password</button>
+            <button class="btn btn-sm btn-danger" data-del="${u.id}" ${u.id === SESSION.user.id ? 'disabled' : ''}>Delete</button>
+          </td>
+        </tr>`).join('')}
+      </tbody></table></div>`;
+
+  main.querySelectorAll('[data-role]').forEach((sel) => sel.addEventListener('change', async () => {
+    try { await api(`/api/users/${sel.dataset.role}`, { method: 'PUT', body: { role: sel.value } }); toast('Role updated'); }
+    catch (e) { toast(e.message, false); pageUsers(main); }
+  }));
+  main.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Delete this user? Their active sessions are revoked immediately.')) return;
+    try { await api(`/api/users/${b.dataset.del}`, { method: 'DELETE' }); toast('User deleted'); pageUsers(main); }
+    catch (e) { toast(e.message, false); }
+  }));
+  main.querySelectorAll('[data-pw]').forEach((b) => b.addEventListener('click', () => resetPwModal(b.dataset.pw, b.dataset.name, () => pageUsers(main))));
+  $('#new-user').addEventListener('click', () => newUserModal(() => pageUsers(main)));
+}
+
+function newUserModal(onSaved) {
+  const wrap = document.createElement('div');
+  wrap.className = 'modal-backdrop';
+  wrap.innerHTML = `<div class="modal" style="width:440px">
+    <h2>New user</h2>
+    <div class="form">
+      <label>Username <span class="hint">letters, digits, and . _ @ -</span><input id="u-name" autocomplete="off" /></label>
+      <label>Role<select id="u-role"><option value="auditor">auditor — read-only</option><option value="admin">admin — full access</option></select></label>
+      <label>Password <span class="hint">at least 12 characters</span><input id="u-pass" type="password" autocomplete="new-password" /></label>
+    </div>
+    <div class="actions">
+      <button class="btn" id="u-cancel">Cancel</button>
+      <button class="btn btn-primary" id="u-save">Create user</button>
+    </div>
+  </div>`;
+  document.body.appendChild(wrap);
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) wrap.remove(); });
+  $('#u-cancel', wrap).addEventListener('click', () => wrap.remove());
+  $('#u-save', wrap).addEventListener('click', async () => {
+    try {
+      await api('/api/users', { method: 'POST', body: {
+        username: $('#u-name', wrap).value.trim(), role: $('#u-role', wrap).value, password: $('#u-pass', wrap).value,
+      } });
+      wrap.remove(); toast('User created'); onSaved();
+    } catch (e) { toast(e.message, false); }
+  });
+}
+
+function resetPwModal(id, name, onSaved) {
+  const wrap = document.createElement('div');
+  wrap.className = 'modal-backdrop';
+  wrap.innerHTML = `<div class="modal" style="width:420px">
+    <h2>Reset password</h2>
+    <p class="card-sub">Set a new password for <strong>${esc(name)}</strong>.</p>
+    <div class="form"><label>New password <span class="hint">at least 12 characters</span><input id="rp-pass" type="password" autocomplete="new-password" /></label></div>
+    <div class="actions">
+      <button class="btn" id="rp-cancel">Cancel</button>
+      <button class="btn btn-primary" id="rp-save">Set password</button>
+    </div>
+  </div>`;
+  document.body.appendChild(wrap);
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) wrap.remove(); });
+  $('#rp-cancel', wrap).addEventListener('click', () => wrap.remove());
+  $('#rp-save', wrap).addEventListener('click', async () => {
+    try {
+      await api(`/api/users/${id}`, { method: 'PUT', body: { password: $('#rp-pass', wrap).value } });
+      wrap.remove(); toast('Password reset'); onSaved();
+    } catch (e) { toast(e.message, false); }
+  });
+}
+
 // ------------------------------------------------------------------ router
 const ROUTES = {
   dashboard: pageDashboard, changes: pageChanges, logons: pageLogons,
   passwords: pagePasswords, gpo: pageGpo, cloud: pageCloud,
-  alerts: pageAlerts, settings: pageSettings,
+  alerts: pageAlerts, users: pageUsers, settings: pageSettings,
 };
+const ADMIN_PAGES = new Set(['users', 'settings']);
 
 function render() {
-  const page = (location.hash.replace(/^#\//, '') || 'dashboard').split('?')[0];
-  const fn = ROUTES[page] || pageDashboard;
-  renderSidebar(ROUTES[page] ? page : 'dashboard');
+  let page = (location.hash.replace(/^#\//, '') || 'dashboard').split('?')[0];
+  if (!ROUTES[page]) page = 'dashboard';
+  if (ADMIN_PAGES.has(page) && !isAdmin()) page = 'dashboard'; // auditors can't reach admin pages
+  const fn = ROUTES[page];
+  renderSidebar(page);
   hideTooltip();
   const main = $('#main');
   main.innerHTML = '<div class="empty">Loading…</div>';
@@ -675,5 +860,77 @@ function render() {
   });
 }
 
-window.addEventListener('hashchange', render);
-render();
+// ------------------------------------------------------------------- auth UI
+function authScreen(inner) {
+  $('#sidebar').style.display = 'none';
+  const main = $('#main');
+  main.style.maxWidth = 'none';
+  main.innerHTML = `<div class="auth-wrap"><div class="auth-card">
+    <div class="auth-brand"><div class="brand-mark">AD</div><div><div class="brand-name">AD Audit Pro</div><div class="brand-sub">Active Directory change auditing</div></div></div>
+    ${inner}
+  </div></div>`;
+  return main;
+}
+
+function loginScreen(msg) {
+  authScreen(`
+    <h2>Sign in</h2>
+    ${msg ? `<div class="auth-msg">${esc(msg)}</div>` : ''}
+    <form class="form" id="login-form" autocomplete="on">
+      <label>Username<input id="li-user" autocomplete="username" autofocus /></label>
+      <label>Password<input id="li-pass" type="password" autocomplete="current-password" /></label>
+      <button class="btn btn-primary" type="submit" style="margin-top:4px">Sign in</button>
+    </form>`);
+  $('#login-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api('/api/auth/login', { method: 'POST', body: { username: $('#li-user').value.trim(), password: $('#li-pass').value } });
+      SESSION.user = r.user; enterApp();
+    } catch (err) { loginScreen(err.message); }
+  });
+}
+
+function setupScreen(msg) {
+  authScreen(`
+    <h2>Create administrator account</h2>
+    <p class="card-sub">This is the first run. Create the administrator account that will manage AD Audit Pro.</p>
+    ${msg ? `<div class="auth-msg">${esc(msg)}</div>` : ''}
+    <form class="form" id="setup-form" autocomplete="on">
+      <label>Username<input id="su-user" autocomplete="username" autofocus /></label>
+      <label>Password <span class="hint">at least 12 characters</span><input id="su-pass" type="password" autocomplete="new-password" /></label>
+      <label>Confirm password<input id="su-confirm" type="password" autocomplete="new-password" /></label>
+      <button class="btn btn-primary" type="submit" style="margin-top:4px">Create account & sign in</button>
+    </form>`);
+  $('#setup-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if ($('#su-pass').value !== $('#su-confirm').value) return setupScreen('Passwords do not match');
+    try {
+      const r = await api('/api/auth/setup', { method: 'POST', body: { username: $('#su-user').value.trim(), password: $('#su-pass').value } });
+      SESSION.user = r.user; enterApp();
+    } catch (err) { setupScreen(err.message); }
+  });
+}
+
+function enterApp() {
+  $('#sidebar').style.display = '';
+  render();
+}
+
+// Entry point: decide between setup, login, and the app.
+async function boot() {
+  try {
+    const me = await api('/api/auth/me');
+    if (me.requireHttps && !me.secure && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+      return authScreen('<h2>HTTPS required</h2><p class="card-sub">This server is configured to require HTTPS. Reconnect over a secure (https://) URL.</p>');
+    }
+    SESSION.user = me.user;
+    if (me.needsSetup) return setupScreen();
+    if (!me.user) return loginScreen();
+    enterApp();
+  } catch (e) {
+    authScreen(`<h2>Cannot reach server</h2><p class="card-sub">${esc(e.message)}</p>`);
+  }
+}
+
+window.addEventListener('hashchange', () => { if (SESSION.user) render(); });
+boot();

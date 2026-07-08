@@ -80,7 +80,35 @@ CREATE TABLE IF NOT EXISTS settings (
   key   TEXT PRIMARY KEY,
   value TEXT
 );
+
+-- Operator accounts for the web UI. Collectors authenticate separately with
+-- the ingest API key, so they never need a user row.
+CREATE TABLE IF NOT EXISTS users (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  role          TEXT NOT NULL DEFAULT 'auditor',   -- admin | auditor
+  created_at    TEXT NOT NULL,
+  last_login    TEXT
+);
+
+-- Server-side sessions. Only the SHA-256 of the cookie token is stored, so a
+-- database read never yields a usable session.
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  ip         TEXT,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 `);
+
+// demo flag: 1 for seeded sample data, 0 for real ingested events. Lets the
+// "remove demo data" purge delete only sample rows and keep real collector
+// events. Existing rows default to 0.
+try { db.exec('ALTER TABLE events ADD COLUMN demo INTEGER NOT NULL DEFAULT 0'); } catch { /* already migrated */ }
 
 // record_id = the Windows event log RecordId on the originating DC. Together
 // with dc it dedupes collector re-sends (bookmark loss, retried batches) when

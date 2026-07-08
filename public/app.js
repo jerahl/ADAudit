@@ -281,12 +281,13 @@ function eventsTable(el, events) {
 
 // Reusable filterable event browser.
 function eventBrowser(container, { category = '', title = '', defaultRange = '7d', quickActions = [] } = {}) {
-  const state = { q: '', action: '', status: '', range: defaultRange, page: 1 };
+  const state = { q: '', action: '', status: '', dc: '', range: defaultRange, page: 1 };
   container.innerHTML = `
     <div class="filters">
       <input type="search" placeholder="Search actor, target, action, source..." id="f-q" />
       <select id="f-action"><option value="">All actions</option></select>
       <select id="f-status"><option value="">Any status</option><option>Success</option><option>Failure</option></select>
+      <select id="f-dc"><option value="">All DCs / services</option></select>
       <select id="f-range">${RANGES.map(([k, l]) => `<option value="${k}" ${k === defaultRange ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <span class="spacer"></span>
       <span class="count-note" id="f-count"></span>
@@ -302,6 +303,8 @@ function eventBrowser(container, { category = '', title = '', defaultRange = '7d
   api(`/api/facets${category ? `?category=${category}` : ''}`).then((f) => {
     $('#f-action', container).innerHTML = '<option value="">All actions</option>' +
       f.actions.map((a) => `<option>${esc(a)}</option>`).join('');
+    $('#f-dc', container).innerHTML = '<option value="">All DCs / services</option>' +
+      f.dcs.map((d) => `<option>${esc(d)}</option>`).join('');
   });
 
   async function load() {
@@ -310,6 +313,7 @@ function eventBrowser(container, { category = '', title = '', defaultRange = '7d
     if (state.q) params.set('q', state.q);
     if (state.action) params.set('action', state.action);
     if (state.status) params.set('status', state.status);
+    if (state.dc) params.set('dc', state.dc);
     const from = rangeFrom(state.range);
     if (from) params.set('from', from);
     const data = await api('/api/events?' + params);
@@ -324,6 +328,7 @@ function eventBrowser(container, { category = '', title = '', defaultRange = '7d
   $('#f-q', container).addEventListener('input', debounce((e) => { state.q = e.target.value; state.page = 1; load(); }, 300));
   $('#f-action', container).addEventListener('change', (e) => { state.action = e.target.value; state.page = 1; load(); });
   $('#f-status', container).addEventListener('change', (e) => { state.status = e.target.value; state.page = 1; load(); });
+  $('#f-dc', container).addEventListener('change', (e) => { state.dc = e.target.value; state.page = 1; load(); });
   $('#f-range', container).addEventListener('change', (e) => { state.range = e.target.value; state.page = 1; load(); });
   $('#pg-prev', container).addEventListener('click', () => { state.page--; load(); });
   $('#pg-next', container).addEventListener('click', () => { state.page++; load(); });
@@ -354,7 +359,8 @@ async function pageDashboard(main) {
     <div class="grid two-col mt">
       <div class="card"><h3>Top actions — last 7 days</h3><p class="card-sub">Most frequent audit event types</p><div id="top-actions"></div></div>
       <div class="card"><h3>Most active administrators — last 7 days</h3><p class="card-sub">By directory, GPO, and cloud changes made</p><div id="top-actors"></div></div>
-    </div>`;
+    </div>
+    <div class="card mt"><h3>Data sources</h3><p class="card-sub">Every domain controller and cloud service reporting into this timeline</p><div id="sources"></div></div>`;
   const s = await api('/api/summary?days=14');
   const t = s.tiles;
   $('#tiles').innerHTML = [
@@ -380,6 +386,25 @@ async function pageDashboard(main) {
 
   hbarList($('#top-actions'), s.topActions.map((r) => ({ name: r.action, n: r.n, color: CATS[r.category]?.color })));
   hbarList($('#top-actors'), s.topActors.map((r) => ({ name: r.actor, n: r.n })));
+
+  const health = (last) => {
+    const h = (Date.now() - new Date(last).getTime()) / 3600000;
+    if (h < 6) return ['Active', 'sev-info'];
+    if (h < 48) return ['Idle', 'sev-warning'];
+    return ['Stale', 'sev-critical'];
+  };
+  $('#sources').innerHTML = s.sources.length ? `<table class="tbl"><thead>
+    <tr><th>Source</th><th>Status</th><th>Last event</th><th>Events (24h)</th><th>Total events</th></tr></thead>
+    <tbody>${s.sources.map((r) => {
+      const [label, cls] = health(r.last_event);
+      return `<tr>
+        <td class="mono">${esc(r.dc)}</td>
+        <td><span class="sev ${cls}">${label}</span></td>
+        <td class="ts">${fmtTs(r.last_event)} <span style="color:var(--muted)">· ${relTime(r.last_event)}</span></td>
+        <td>${r.events24h.toLocaleString()}</td>
+        <td>${r.total.toLocaleString()}</td>
+      </tr>`;
+    }).join('')}</tbody></table>` : '<div class="empty">No sources reporting yet.</div>';
 }
 
 function pageChanges(main) {

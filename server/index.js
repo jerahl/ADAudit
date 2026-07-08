@@ -75,12 +75,15 @@ function validateIngest(ev) {
   if (!CATEGORIES.includes(ev.category)) return `category must be one of: ${CATEGORIES.join(', ')}`;
   if (!ev.action || typeof ev.action !== 'string') return 'action is required';
   if (ev.ts && Number.isNaN(Date.parse(ev.ts))) return 'ts must be an ISO-8601 timestamp';
+  if (ev.record_id !== undefined && ev.record_id !== null && !Number.isInteger(ev.record_id)) return 'record_id must be an integer';
   return null;
 }
 
+// OR IGNORE + the unique (dc, record_id) index makes ingestion idempotent per
+// domain controller: collector retries and bookmark resets don't duplicate.
 const insertEvent = db.prepare(`
-  INSERT INTO events (ts, category, action, status, actor, target, target_type, source, dc, event_id, details)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  INSERT OR IGNORE INTO events (ts, category, action, status, actor, target, target_type, source, dc, event_id, record_id, details)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
 
 function ingestOne(ev) {
   const ts = ev.ts ? new Date(ev.ts).toISOString() : new Date().toISOString();
@@ -92,8 +95,10 @@ function ingestOne(ev) {
     ev.source ? String(ev.source).slice(0, 120) : null,
     ev.dc ? String(ev.dc).slice(0, 120) : null,
     Number.isInteger(ev.event_id) ? ev.event_id : null,
+    Number.isInteger(ev.record_id) ? ev.record_id : null,
     ev.details ? JSON.stringify(ev.details).slice(0, 20000) : null
   );
+  if (res.changes === 0) return { duplicate: true, alerts: [] };
   const stored = { ...ev, ts, id: Number(res.lastInsertRowid) };
   const alerts = evaluateEvent(stored);
   return { id: stored.id, alerts };
@@ -146,8 +151,13 @@ route('GET', '/api/summary', (req, res, q) => {
   const failedByDay = db.prepare(`
     SELECT substr(ts, 1, 10) AS day, COUNT(*) AS n FROM events
     WHERE ts >= ? AND action = 'Logon Failed' GROUP BY day ORDER BY day ASC`).all(sinceDay);
+  // One row per reporting source (each DC's collector, Entra ID, M365, ...)
+  const sources = db.prepare(`
+    SELECT dc, COUNT(*) AS total, MAX(ts) AS last_event,
+           SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END) AS events24h
+    FROM events WHERE dc IS NOT NULL GROUP BY dc ORDER BY dc`).all(iso(86400000));
 
-  json(res, 200, { tiles, series: Object.values(seriesMap), topActions, topActors, recentAlerts, failedByDay });
+  json(res, 200, { tiles, series: Object.values(seriesMap), topActions, topActors, recentAlerts, failedByDay, sources });
 });
 
 // --- events
@@ -190,7 +200,13 @@ route('POST', '/api/events', async (req, res) => {
     db.exec('ROLLBACK');
     throw e;
   }
-  json(res, 201, { ingested: results.length, alertsFired: results.reduce((s, r) => s + r.alerts.length, 0), results });
+  const duplicates = results.filter((r) => r.duplicate).length;
+  json(res, 201, {
+    ingested: results.length - duplicates,
+    duplicatesSkipped: duplicates,
+    alertsFired: results.reduce((s, r) => s + r.alerts.length, 0),
+    results,
+  });
 });
 
 route('GET', '/api/facets', (req, res, q) => {

@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 `);
 
+// record_id = the Windows event log RecordId on the originating DC. Together
+// with dc it dedupes collector re-sends (bookmark loss, retried batches) when
+// ingesting from multiple domain controllers. NULLs (cloud events, older
+// collectors) are exempt — SQLite treats NULLs as distinct in unique indexes.
+try { db.exec('ALTER TABLE events ADD COLUMN record_id INTEGER'); } catch { /* already migrated */ }
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dc_record ON events(dc, record_id)');
+
 function getSetting(key, fallback = '') {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
   return row ? row.value : fallback;

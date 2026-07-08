@@ -105,6 +105,7 @@ $payload = foreach ($e in ($events | Sort-Object TimeCreated)) {
         source      = $source
         dc          = $env:COMPUTERNAME
         event_id    = [int]$e.Id
+        record_id   = [long]$e.RecordId   # server dedupes on (dc, record_id) — retries are safe
         details     = $details
     }
 }

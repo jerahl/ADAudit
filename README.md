@@ -80,6 +80,14 @@ tables in the UI.
    normalized audit events, keeps a bookmark so nothing is sent twice, and
    batches POSTs to the API. Set the API key under **Settings → Event
    ingestion**.
+
+   Run the collector on **every domain controller** — each one reports
+   independently under its own name. Ingestion is idempotent per DC: events
+   carry the event log's `record_id`, and the server enforces a unique
+   `(dc, record_id)` key, so collector retries or bookmark resets never create
+   duplicates. The dashboard's **Data sources** card shows each DC's last
+   event and 24-hour volume, so a collector that stops reporting is visible
+   immediately, and every event view can be filtered to a single DC.
 3. For Entra ID / M365, forward audit records from the Microsoft Graph or the
    unified audit log to the same endpoint with `category: "cloud"`.
 

@@ -9,7 +9,10 @@
     "dev": "node --no-warnings --watch server/index.js"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=18.17.0"
+  },
+  "optionalDependencies": {
+    "better-sqlite3": "^11.10.0"
   },
   "license": "MIT"
 }

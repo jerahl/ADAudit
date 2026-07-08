@@ -1,7 +1,26 @@
 'use strict';
-const { DatabaseSync } = require('node:sqlite');
 const path = require('node:path');
 const fs = require('node:fs');
+
+// SQLite driver: prefer the built-in node:sqlite (Node >= 22.13, zero
+// dependencies); fall back to the better-sqlite3 package on older Node.
+// Both expose the same synchronous prepare/run/get/all/exec API.
+let DatabaseSync;
+if (process.env.ADAUDIT_SQLITE !== 'better-sqlite3') {
+  try { ({ DatabaseSync } = require('node:sqlite')); } catch { /* older Node */ }
+}
+if (!DatabaseSync) {
+  try {
+    DatabaseSync = require('better-sqlite3');
+  } catch {
+    console.error(
+      'AD Audit Pro needs a SQLite driver. Either:\n' +
+      '  - run on Node.js >= 22.13 (uses the built-in node:sqlite, nothing to install), or\n' +
+      `  - run "npm install" on this Node (${process.version}) to get the better-sqlite3 fallback.`
+    );
+    process.exit(1);
+  }
+}
 
 const DATA_DIR = process.env.ADAUDIT_DATA_DIR || path.join(__dirname, '..', 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });

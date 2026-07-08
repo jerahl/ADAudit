@@ -32,12 +32,20 @@ instead of hours.
 
 ## Quick start
 
-Requires Node.js ≥ 22.13 (uses the built-in `node:sqlite` — no dependencies to
-install).
+On **Node.js ≥ 22.13** there is nothing to install — the app uses the built-in
+`node:sqlite`:
 
 ```bash
 npm run seed    # load 90 days of realistic demo data (safe to re-run)
 npm start       # serve the app on http://localhost:3000
+```
+
+On **Node.js 18 or 20**, run `npm install` first — it pulls in the
+`better-sqlite3` fallback driver (same API, used automatically when
+`node:sqlite` is unavailable):
+
+```bash
+npm install && npm run seed && npm start
 ```
 
 Open <http://localhost:3000>. To start fresh with new demo data:

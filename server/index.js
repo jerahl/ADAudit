@@ -344,7 +344,7 @@ route('POST', '/api/events', async (req, res) => {
     alertsFired: results.reduce((s, r) => s + r.alerts.length, 0),
     results,
   });
-});
+}, 'public'); // key/session checked inside the handler; must bypass the session gate
 
 route('GET', '/api/facets', (req, res, q) => {
   const cat = q.get('category');

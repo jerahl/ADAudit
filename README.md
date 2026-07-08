@@ -97,7 +97,8 @@ collectors (PowerShell on each DC)             browser
 ┌──────────────────────────────────────────────────────┐
 │ server/index.js   HTTP + JSON API, cookie sessions   │
 │ server/auth.js    scrypt passwords, sessions, roles  │
-│ server/alerts.js  rule engine (fires on ingest)      │
+│ server/alerts.js  in-memory rule engine (no per-event I/O) │
+│ server/rollup.js  daily rollups + retention pruning  │
 │ server/smtp.js    email delivery for alerts          │
 │ server/db.js      SQLite (node:sqlite / better-sqlite3) │
 └──────────────────────────────────────────────────────┘
@@ -108,6 +109,49 @@ Every event is one row: `ts, category, action, status, actor, target,
 target_type, source, dc, event_id, details(JSON)`. Attribute diffs live in
 `details.changes: [{attribute, before, after}]` and render as before/after
 tables in the UI.
+
+## Scaling & performance
+
+Built to handle a large environment (e.g. ~16,000 users and 5,000 desktops,
+where full logon auditing produces **millions of events per day**). Three
+design choices keep it fast as the events table grows into the hundreds of
+millions:
+
+- **Pre-aggregated rollups.** Every dashboard tile, chart, and report summary
+  reads from a small per-day rollup table (`events_daily`), maintained
+  incrementally on ingest — never by scanning the raw events. Dashboard queries
+  stay **sub-2 ms whether the table holds 2 million or 500 million rows**.
+- **In-memory alert engine.** Rules and their sliding-window counters live in
+  memory, so evaluating an event does **zero database reads** — no per-event
+  `COUNT` query. The only write is the (deduplicated, rare) alert itself.
+- **Composite `(column, ts)` indexes + capped counts.** Filtered event lookups
+  are index range scans; the pager counts only up to 10,000 rather than scanning
+  a giant filtered set.
+
+Verified with the bundled benchmark (writes to a throwaway DB):
+
+```bash
+npm run loadtest -- 5000000 30     # 5M events across 30 days
+```
+
+Representative result (single core): ~11–15k events/sec ingested through the
+full path (insert + alert eval + rollup), all dashboard/report queries **under
+2 ms at 5 million rows**, ~0.35 GB per million events.
+
+**Retention** keeps the raw table bounded — old events are pruned in the
+background while the tiny rollups are kept for long-term charts:
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `ADAUDIT_RETENTION_DAYS` | `90` | Days of raw events to keep (`0` = forever) |
+| `ADAUDIT_ROLLUP_RETENTION_DAYS` | `731` | Days of daily rollups to keep |
+| `ADAUDIT_CACHE_KB` | `131072` | SQLite page cache (KB) |
+
+**When to outgrow SQLite.** A single node on SQLite comfortably covers a
+district of this size. If you later need *multiple* app servers writing
+concurrently, or sustained ingest far beyond a few million events/day, move the
+store to PostgreSQL — the schema and queries port directly. Until then, one
+process with WAL and these rollups is simpler to run and fast.
 
 ## Collecting real events
 

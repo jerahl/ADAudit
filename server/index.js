@@ -4,9 +4,13 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const { db, getSetting, setSetting } = require('./db');
-const { evaluateEvent, ensureBuiltinRules } = require('./alerts');
+const { evaluateEvent, ensureBuiltinRules, invalidateRules, pruneAlertState } = require('./alerts');
 const { sendMail } = require('./smtp');
 const auth = require('./auth');
+const rollup = require('./rollup');
+
+const RETENTION_DAYS = parseInt(process.env.ADAUDIT_RETENTION_DAYS || '90', 10);        // 0 = keep forever
+const ROLLUP_RETENTION_DAYS = parseInt(process.env.ADAUDIT_ROLLUP_RETENTION_DAYS || '731', 10);
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -110,21 +114,28 @@ const insertEvent = db.prepare(`
 
 function ingestOne(ev) {
   const ts = ev.ts ? new Date(ev.ts).toISOString() : new Date().toISOString();
+  const action = String(ev.action).slice(0, 120);
+  const status = ev.status === 'Failure' ? 'Failure' : 'Success';
+  const dc = ev.dc ? String(ev.dc).slice(0, 120) : null;
   const res = insertEvent.run(
-    ts, ev.category, String(ev.action).slice(0, 120), ev.status === 'Failure' ? 'Failure' : 'Success',
+    ts, ev.category, action, status,
     ev.actor ? String(ev.actor).slice(0, 200) : null,
     ev.target ? String(ev.target).slice(0, 300) : null,
     ev.target_type ? String(ev.target_type).slice(0, 60) : null,
     ev.source ? String(ev.source).slice(0, 120) : null,
-    ev.dc ? String(ev.dc).slice(0, 120) : null,
+    dc,
     Number.isInteger(ev.event_id) ? ev.event_id : null,
     Number.isInteger(ev.record_id) ? ev.record_id : null,
     ev.details ? JSON.stringify(ev.details).slice(0, 20000) : null
   );
   if (res.changes === 0) return { duplicate: true, alerts: [] };
-  const stored = { ...ev, ts, id: Number(res.lastInsertRowid) };
+  // Normalized fields, so rollups and alert windows see the stored values.
+  const stored = {
+    id: Number(res.lastInsertRowid), ts, category: ev.category, action, status,
+    actor: ev.actor || null, target: ev.target || null, source: ev.source || null, dc,
+  };
   const alerts = evaluateEvent(stored);
-  return { id: stored.id, alerts };
+  return { id: stored.id, alerts, stored };
 }
 
 // ------------------------------------------------------------------ routes
@@ -248,63 +259,49 @@ route('DELETE', '/api/users/:id', (req, res, q, p) => {
   json(res, 200, { ok: true });
 }, 'admin');
 
-// --- summary / dashboard
+// --- summary / dashboard — served entirely from rollups (+ small alert/actor
+// queries), so it stays fast regardless of how many raw events exist.
 route('GET', '/api/summary', (req, res, q) => {
   const days = Math.min(parseInt(q.get('days') || '14', 10) || 14, 90);
-  const now = Date.now();
-  const iso = (msAgo) => new Date(now - msAgo).toISOString();
-  const count = (sql, ...p) => db.prepare(sql).get(...p).n;
+  const tiles = rollup.readTiles();
+  tiles.openAlerts = db.prepare('SELECT COUNT(*) AS n FROM alerts WHERE acknowledged = 0').get().n;
 
-  const tiles = {
-    events24h: count('SELECT COUNT(*) AS n FROM events WHERE ts >= ?', iso(86400000)),
-    changes24h: count(`SELECT COUNT(*) AS n FROM events WHERE ts >= ? AND category IN ('change','gpo','cloud')`, iso(86400000)),
-    failedLogons24h: count(`SELECT COUNT(*) AS n FROM events WHERE ts >= ? AND action = 'Logon Failed'`, iso(86400000)),
-    lockouts7d: count(`SELECT COUNT(*) AS n FROM events WHERE ts >= ? AND action = 'Account Locked Out'`, iso(7 * 86400000)),
-    passwordResets7d: count(`SELECT COUNT(*) AS n FROM events WHERE ts >= ? AND action IN ('Password Reset','Password Changed')`, iso(7 * 86400000)),
-    openAlerts: count('SELECT COUNT(*) AS n FROM alerts WHERE acknowledged = 0'),
-  };
-
-  const sinceDay = new Date(now - (days - 1) * 86400000).toISOString().slice(0, 10);
-  const rows = db.prepare(`
-    SELECT substr(ts, 1, 10) AS day, category, COUNT(*) AS n
-    FROM events WHERE ts >= ? GROUP BY day, category ORDER BY day ASC`).all(sinceDay);
-  const seriesMap = {};
-  for (let i = days - 1; i >= 0; i--) {
-    const day = new Date(now - i * 86400000).toISOString().slice(0, 10);
-    seriesMap[day] = { day, change: 0, logon: 0, password: 0, gpo: 0, cloud: 0 };
-  }
-  for (const r of rows) if (seriesMap[r.day]) seriesMap[r.day][r.category] = r.n;
-
-  const topActions = db.prepare(`
-    SELECT action, category, COUNT(*) AS n FROM events WHERE ts >= ?
-    GROUP BY action ORDER BY n DESC LIMIT 8`).all(iso(7 * 86400000));
+  // topActors is high-cardinality (not rolled up), but scoped to admin-change
+  // categories which are low-volume and indexed by (category, ts).
+  const since7 = new Date(Date.now() - 7 * 86400000).toISOString();
   const topActors = db.prepare(`
     SELECT actor, COUNT(*) AS n FROM events
     WHERE ts >= ? AND category IN ('change','gpo','cloud') AND actor IS NOT NULL
-    GROUP BY actor ORDER BY n DESC LIMIT 8`).all(iso(7 * 86400000));
+    GROUP BY actor ORDER BY n DESC LIMIT 8`).all(since7);
   const recentAlerts = db.prepare('SELECT * FROM alerts ORDER BY ts DESC LIMIT 6').all();
-  const failedByDay = db.prepare(`
-    SELECT substr(ts, 1, 10) AS day, COUNT(*) AS n FROM events
-    WHERE ts >= ? AND action = 'Logon Failed' GROUP BY day ORDER BY day ASC`).all(sinceDay);
-  // One row per reporting source (each DC's collector, Entra ID, M365, ...)
-  const sources = db.prepare(`
-    SELECT dc, COUNT(*) AS total, MAX(ts) AS last_event,
-           SUM(CASE WHEN ts >= ? THEN 1 ELSE 0 END) AS events24h
-    FROM events WHERE dc IS NOT NULL GROUP BY dc ORDER BY dc`).all(iso(86400000));
 
-  json(res, 200, { tiles, series: Object.values(seriesMap), topActions, topActors, recentAlerts, failedByDay, sources });
+  json(res, 200, {
+    tiles,
+    series: rollup.readSeries(days),
+    topActions: rollup.readTopActions(7),
+    topActors,
+    recentAlerts,
+    failedByDay: rollup.readFailedByDay(days),
+    sources: rollup.readSources(),
+  });
 });
 
 // --- events
+const COUNT_CAP = 10000;
 route('GET', '/api/events', (req, res, q) => {
   const limit = Math.min(parseInt(q.get('limit') || '50', 10) || 50, 500);
   const page = Math.max(parseInt(q.get('page') || '1', 10) || 1, 1);
   const { where, params } = buildEventFilters(q);
-  const total = db.prepare(`SELECT COUNT(*) AS n FROM events ${where}`).get(...params).n;
+  // Count only up to the cap — counting an unfiltered multi-hundred-million row
+  // table would scan the whole thing just to render a pager.
+  const counted = db.prepare(
+    `SELECT COUNT(*) AS n FROM (SELECT 1 FROM events ${where} LIMIT ${COUNT_CAP + 1})`
+  ).get(...params).n;
+  const totalCapped = counted > COUNT_CAP;
   const events = db.prepare(
     `SELECT * FROM events ${where} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`
   ).all(...params, limit, (page - 1) * limit).map(parseEvent);
-  json(res, 200, { total, page, limit, events });
+  json(res, 200, { total: Math.min(counted, COUNT_CAP), totalCapped, page, limit, events });
 });
 
 route('GET', '/api/events/:id', (req, res, q, p) => {
@@ -334,6 +331,7 @@ route('POST', '/api/events', async (req, res) => {
   db.exec('BEGIN');
   try {
     for (const ev of list) results.push(ingestOne(ev));
+    rollup.applyRollup(results.filter((r) => r.stored).map((r) => r.stored));
     db.exec('COMMIT');
   } catch (e) {
     db.exec('ROLLBACK');
@@ -375,6 +373,7 @@ route('POST', '/api/rules', async (req, res) => {
   ).run(String(b.name).slice(0, 120), String(b.description || '').slice(0, 500), severity,
         b.enabled === false ? 0 : 1, JSON.stringify(cond), String(b.notify_email || '').slice(0, 200),
         new Date().toISOString());
+  invalidateRules();
   json(res, 201, { id: Number(r.lastInsertRowid) });
 }, 'admin');
 
@@ -392,6 +391,7 @@ route('PUT', '/api/rules/:id', async (req, res, q, p) => {
   };
   db.prepare(`UPDATE alert_rules SET name=?, description=?, severity=?, enabled=?, conditions=?, notify_email=? WHERE id=?`)
     .run(updates.name, updates.description, updates.severity, updates.enabled, updates.conditions, updates.notify_email, rule.id);
+  invalidateRules();
   json(res, 200, { ok: true });
 }, 'admin');
 
@@ -400,6 +400,7 @@ route('DELETE', '/api/rules/:id', (req, res, q, p) => {
   if (!rule) return json(res, 404, { error: 'Rule not found' });
   if (rule.builtin) return json(res, 400, { error: 'Built-in rules cannot be deleted — disable them instead' });
   db.prepare('DELETE FROM alert_rules WHERE id = ?').run(rule.id);
+  invalidateRules();
   json(res, 200, { ok: true });
 }, 'admin');
 
@@ -431,31 +432,19 @@ route('POST', '/api/alerts/ack-all', (req, res) => {
 route('GET', '/api/reports/passwords', (req, res, q) => {
   const days = Math.min(parseInt(q.get('days') || '30', 10) || 30, 365);
   const since = new Date(Date.now() - days * 86400000).toISOString();
-  const count = (action, status) => db.prepare(
-    `SELECT COUNT(*) AS n FROM events WHERE ts >= ? AND action = ?${status ? ' AND status = ?' : ''}`
-  ).get(...(status ? [since, action, status] : [since, action])).n;
-  const summary = {
-    changed: count('Password Changed'),
-    reset: count('Password Reset'),
-    failed: count('Password Change Failed'),
-    unlocked: count('Account Unlocked'),
-    lockouts: count('Account Locked Out'),
-  };
+  // Aggregate counts + daily series from rollups; the "who / which account"
+  // breakdowns are indexed lookups over the (low-volume) password/lockout rows.
+  const summary = rollup.readPasswordSummary(days);
+  const byDay = rollup.readPasswordByDay(days);
   const topResetAdmins = db.prepare(`
-    SELECT actor, COUNT(*) AS n FROM events WHERE ts >= ? AND action = 'Password Reset'
+    SELECT actor, COUNT(*) AS n FROM events WHERE action = 'Password Reset' AND ts >= ?
     GROUP BY actor ORDER BY n DESC LIMIT 6`).all(since);
   const mostLockedOut = db.prepare(`
-    SELECT target, COUNT(*) AS n FROM events WHERE ts >= ? AND action = 'Account Locked Out'
+    SELECT target, COUNT(*) AS n FROM events WHERE action = 'Account Locked Out' AND ts >= ?
     GROUP BY target ORDER BY n DESC LIMIT 6`).all(since);
   const recentLockouts = db.prepare(`
-    SELECT * FROM events WHERE ts >= ? AND action = 'Account Locked Out'
+    SELECT * FROM events WHERE action = 'Account Locked Out' AND ts >= ?
     ORDER BY ts DESC LIMIT 12`).all(since).map(parseEvent);
-  const byDay = db.prepare(`
-    SELECT substr(ts,1,10) AS day,
-      SUM(CASE WHEN action = 'Password Changed' THEN 1 ELSE 0 END) AS changed,
-      SUM(CASE WHEN action = 'Password Reset' THEN 1 ELSE 0 END) AS reset,
-      SUM(CASE WHEN action = 'Account Locked Out' THEN 1 ELSE 0 END) AS lockouts
-    FROM events WHERE ts >= ? AND category IN ('password','logon') GROUP BY day ORDER BY day ASC`).all(since);
   json(res, 200, { days, summary, topResetAdmins, mostLockedOut, recentLockouts, byDay });
 });
 
@@ -509,6 +498,7 @@ route('DELETE', '/api/events', (req, res, q) => {
     db.exec('ROLLBACK');
     throw e;
   }
+  rollup.rebuildRollups(); // keep aggregates consistent with the surviving events
   json(res, 200, { scope, removed });
 }, 'admin');
 
@@ -599,8 +589,30 @@ bootstrapAdmin();
 auth.cleanupSessions();
 setInterval(() => auth.cleanupSessions(), 60 * 60 * 1000).unref();
 
+// Bounded alert state and lets SQLite refresh query plans as the table grows.
+setInterval(() => pruneAlertState(), 10 * 60 * 1000).unref();
+setInterval(() => { try { db.exec('PRAGMA optimize'); } catch { /* ignore */ } }, 6 * 60 * 60 * 1000).unref();
+
+// Retention: prune raw events older than RETENTION_DAYS in the background,
+// keeping the (much smaller) rollups for historical charts. Runs shortly after
+// startup and then every 6 hours.
+function runRetention() {
+  if (RETENTION_DAYS <= 0) return;
+  try {
+    const r = rollup.pruneOldData(RETENTION_DAYS, ROLLUP_RETENTION_DAYS);
+    if (r.events || r.alerts || r.rollups) {
+      console.log(`Retention: pruned ${r.events} events, ${r.alerts} acked alerts, ${r.rollups} rollup rows.`);
+    }
+  } catch (e) {
+    console.error(`Retention prune failed: ${e.message}`);
+  }
+}
+setTimeout(runRetention, 60 * 1000).unref();
+setInterval(runRetention, 6 * 60 * 60 * 1000).unref();
+
 server.listen(PORT, () => {
   console.log(`AD Audit Pro listening on http://localhost:${PORT}`);
+  console.log(`Retention: ${RETENTION_DAYS > 0 ? RETENTION_DAYS + ' days of raw events, ' + ROLLUP_RETENTION_DAYS + ' days of rollups' : 'disabled (keeping everything)'}.`);
   if (auth.countUsers() === 0) {
     console.log('First run — open the app to create the administrator account, or run `npm run useradd`.');
   }

@@ -385,8 +385,9 @@ function eventBrowser(container, { category = '', title = '', defaultRange = '7d
     const data = await api('/api/events?' + params);
     eventsTable($('#evt-table', container), data.events);
     const pages = Math.max(1, Math.ceil(data.total / data.limit));
-    $('#f-count', container).textContent = `${data.total.toLocaleString()} events`;
-    $('#pg-info', container).textContent = `Page ${data.page} of ${pages}`;
+    const count = `${data.total.toLocaleString()}${data.totalCapped ? '+' : ''}`;
+    $('#f-count', container).textContent = `${count} events${data.totalCapped ? ' — narrow the filters to see an exact count' : ''}`;
+    $('#pg-info', container).textContent = `Page ${data.page}${data.totalCapped ? '' : ' of ' + pages}`;
     $('#pg-prev', container).disabled = data.page <= 1;
     $('#pg-next', container).disabled = data.page >= pages;
   }
@@ -430,12 +431,12 @@ async function pageDashboard(main) {
   const s = await api('/api/summary?days=14');
   const t = s.tiles;
   $('#tiles').innerHTML = [
-    ['Events (24h)', t.events24h.toLocaleString(), 'all categories', false],
-    ['Changes (24h)', t.changes24h, 'AD · GPO · cloud', false],
-    ['Failed logons (24h)', t.failedLogons24h, 'event 4625', t.failedLogons24h > 25],
-    ['Lockouts (7d)', t.lockouts7d, 'event 4740', t.lockouts7d > 5],
-    ['Password activity (7d)', t.passwordResets7d, 'changes + resets', false],
-    ['Open alerts', t.openAlerts, 'unacknowledged', t.openAlerts > 0],
+    ['Events (today)', t.eventsToday.toLocaleString(), 'all categories', false],
+    ['Changes (today)', t.changesToday.toLocaleString(), 'AD · GPO · cloud', false],
+    ['Failed logons (today)', t.failedLogonsToday.toLocaleString(), 'event 4625', t.failedLogonsToday > 250],
+    ['Lockouts (7d)', t.lockouts7d.toLocaleString(), 'event 4740', t.lockouts7d > 25],
+    ['Password activity (7d)', t.passwordActivity7d.toLocaleString(), 'changes + resets', false],
+    ['Open alerts', t.openAlerts.toLocaleString(), 'unacknowledged', t.openAlerts > 0],
   ].map(([label, value, sub, bad]) => `
     <div class="card tile"><div class="tile-label">${label}</div>
     <div class="tile-value ${bad ? 'bad' : ''}">${value}</div><div class="tile-sub">${sub}</div></div>`).join('');

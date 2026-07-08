@@ -6,6 +6,7 @@
 // Everything here is fictional sample data.
 const { db, setSetting } = require('./db');
 const { ensureBuiltinRules, evaluateEvent } = require('./alerts');
+const { rebuildRollups } = require('./rollup');
 
 const DAYS = parseInt(process.env.SEED_DAYS || '90', 10);
 const DOMAIN = 'district.local';
@@ -402,6 +403,9 @@ function seed() {
   }
   seedStoryArcs();
   db.exec('COMMIT');
+
+  // Build the rollups from the seeded events.
+  rebuildRollups();
 
   // Backfill alerts by replaying the real engine over the last 7 days.
   const since = new Date(Date.now() - 7 * 86400000).toISOString();

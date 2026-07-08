@@ -8,6 +8,7 @@
     "seed": "node --no-warnings server/seed.js",
     "reset": "node --no-warnings server/reset.js",
     "useradd": "node --no-warnings server/useradd.js",
+    "loadtest": "node --no-warnings scripts/loadtest.js",
     "dev": "node --no-warnings --watch server/index.js"
   },
   "engines": {

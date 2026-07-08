@@ -27,8 +27,18 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 const DB_PATH = process.env.ADAUDIT_DB || path.join(DATA_DIR, 'adaudit.db');
 
 const db = new DatabaseSync(DB_PATH);
+// Tuning for high ingest volume (millions of events/day). WAL lets readers and
+// the writer proceed concurrently; NORMAL sync is durable enough under WAL and
+// far faster; a large page cache + mmap keep hot indexes in memory; busy_timeout
+// avoids spurious "database is locked" under contention.
 db.exec('PRAGMA journal_mode = WAL');
 db.exec('PRAGMA foreign_keys = ON');
+db.exec('PRAGMA synchronous = NORMAL');
+db.exec('PRAGMA busy_timeout = 10000');
+db.exec('PRAGMA temp_store = MEMORY');
+db.exec(`PRAGMA cache_size = ${process.env.ADAUDIT_CACHE_KB ? -Math.abs(parseInt(process.env.ADAUDIT_CACHE_KB, 10)) : -131072}`); // ~128 MB
+db.exec('PRAGMA mmap_size = 268435456'); // 256 MB
+db.exec('PRAGMA wal_autocheckpoint = 2000');
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS events (
@@ -47,9 +57,6 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts        ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_cat_ts    ON events(category, ts);
-CREATE INDEX IF NOT EXISTS idx_events_action    ON events(action);
-CREATE INDEX IF NOT EXISTS idx_events_target    ON events(target);
-CREATE INDEX IF NOT EXISTS idx_events_actor     ON events(actor);
 
 CREATE TABLE IF NOT EXISTS alert_rules (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -103,12 +110,47 @@ CREATE TABLE IF NOT EXISTS sessions (
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+-- Pre-aggregated daily counts so dashboards never scan the events table.
+-- Maintained incrementally on ingest and retained longer than raw events, so
+-- historical charts survive retention pruning. Cardinality stays small
+-- (days × categories × actions × status × DCs).
+CREATE TABLE IF NOT EXISTS events_daily (
+  day      TEXT NOT NULL,
+  category TEXT NOT NULL,
+  action   TEXT NOT NULL,
+  status   TEXT NOT NULL,
+  dc       TEXT NOT NULL DEFAULT '',
+  n        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, category, action, status, dc)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_daily_action ON events_daily(action, day);
+
+-- Last-seen timestamp per reporting source (collector health), kept even after
+-- the source's raw events are pruned.
+CREATE TABLE IF NOT EXISTS dc_stats (
+  dc      TEXT PRIMARY KEY,
+  last_ts TEXT
+);
 `);
 
 // demo flag: 1 for seeded sample data, 0 for real ingested events. Lets the
 // "remove demo data" purge delete only sample rows and keep real collector
 // events. Existing rows default to 0.
 try { db.exec('ALTER TABLE events ADD COLUMN demo INTEGER NOT NULL DEFAULT 0'); } catch { /* already migrated */ }
+
+// Composite (column, ts) indexes so the common "filter by X within a time
+// range, newest first" queries are index-only range scans at any table size.
+// The older single-column indexes are dropped — they are strictly covered by
+// these and would only slow inserts.
+db.exec(`
+  DROP INDEX IF EXISTS idx_events_action;
+  DROP INDEX IF EXISTS idx_events_target;
+  DROP INDEX IF EXISTS idx_events_actor;
+  CREATE INDEX IF NOT EXISTS idx_events_action_ts ON events(action, ts);
+  CREATE INDEX IF NOT EXISTS idx_events_target_ts ON events(target, ts);
+  CREATE INDEX IF NOT EXISTS idx_events_dc_ts     ON events(dc, ts);
+`);
 
 // record_id = the Windows event log RecordId on the originating DC. Together
 // with dc it dedupes collector re-sends (bookmark loss, retried batches) when

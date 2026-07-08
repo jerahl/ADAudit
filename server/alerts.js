@@ -18,7 +18,9 @@
 const { db, getSetting } = require('./db');
 const { sendMail } = require('./smtp');
 
-const DEDUPE_MINUTES = 60; // don't re-fire the same rule+subject within this window
+const DEDUPE_MS = (parseInt(process.env.ADAUDIT_ALERT_DEDUPE_MIN || '30', 10) || 30) * 60000;
+const SEP = '\x00';
+const MAX_STATE_KEYS = 500000; // hard cap so alert state can't grow unbounded
 
 function ruleMatches(cond, ev) {
   if (cond.category && cond.category !== ev.category) return false;
@@ -33,32 +35,57 @@ function ruleMatches(cond, ev) {
   return true;
 }
 
-// Count events matching the rule within the threshold window, sharing the
-// grouped value with this event.
-function windowCount(cond, ev) {
-  const th = cond.threshold;
-  const since = new Date(new Date(ev.ts).getTime() - th.minutes * 60000).toISOString();
-  const clauses = ['ts >= ?', 'ts <= ?'];
-  const params = [since, ev.ts];
-  if (cond.category) { clauses.push('category = ?'); params.push(cond.category); }
-  if (Array.isArray(cond.actions) && cond.actions.length) {
-    clauses.push(`action IN (${cond.actions.map(() => '?').join(',')})`);
-    params.push(...cond.actions);
-  }
-  if (cond.status) { clauses.push('status = ?'); params.push(cond.status); }
-  const groupBy = ['actor', 'target', 'source'].includes(th.group_by) ? th.group_by : 'target';
-  clauses.push(`${groupBy} = ?`);
-  params.push(ev[groupBy] || '');
-  const row = db.prepare(`SELECT COUNT(*) AS n FROM events WHERE ${clauses.join(' AND ')}`).get(...params);
-  return { count: row.n, groupBy, key: ev[groupBy] || '' };
+// The enabled-rules list is cached and parsed once, not re-read from the DB on
+// every event (which would be a query per ingested event). Invalidated whenever
+// rules change.
+let rulesCache = null;
+function getRules() {
+  if (rulesCache) return rulesCache;
+  rulesCache = db.prepare('SELECT * FROM alert_rules WHERE enabled = 1').all().map((r) => {
+    let cond = {};
+    try { cond = JSON.parse(r.conditions); } catch { /* skip bad rule */ }
+    return { ...r, cond };
+  });
+  return rulesCache;
+}
+function invalidateRules() { rulesCache = null; }
+
+// In-memory alerting state — no per-event database reads.
+//   windows[rule|group] = [event-ts-ms, ...]   sliding window for threshold rules
+//   lastFired[rule|subject] = event-ts-ms       dedupe so an alert can't storm
+const windows = new Map();
+const lastFired = new Map();
+
+function firedRecently(key, tsMs) {
+  const prev = lastFired.get(key);
+  return prev !== undefined && (tsMs - prev) < DEDUPE_MS;
 }
 
-function recentlyFired(ruleId, subject, ts) {
-  const since = new Date(new Date(ts).getTime() - DEDUPE_MINUTES * 60000).toISOString();
-  const row = db.prepare(
-    `SELECT id FROM alerts WHERE rule_id = ? AND message LIKE ? AND ts >= ? LIMIT 1`
-  ).get(ruleId, `%${subject}%`, since);
-  return !!row;
+// Sliding-window count for a threshold rule, keyed by the grouped value.
+function windowHit(rule, ev, tsMs) {
+  const th = rule.cond.threshold;
+  const groupBy = ['actor', 'target', 'source'].includes(th.group_by) ? th.group_by : 'target';
+  const groupKey = ev[groupBy] || '';
+  const key = rule.id + SEP + groupKey;
+  const cutoff = tsMs - th.minutes * 60000;
+  let arr = windows.get(key);
+  if (!arr) { arr = []; windows.set(key, arr); }
+  // prune outside the window, then append
+  let i = 0; while (i < arr.length && arr[i] < cutoff) i++;
+  if (i) arr.splice(0, i);
+  arr.push(tsMs);
+  const cap = Math.max(th.count * 4, 64);
+  if (arr.length > cap) arr.splice(0, arr.length - cap);
+  return { count: arr.length, groupBy, key: groupKey, dedupeKey: key };
+}
+
+// Drop stale entries so the maps stay bounded. Called on a timer.
+function pruneAlertState() {
+  const now = Date.now();
+  for (const [k, arr] of windows) if (!arr.length || arr[arr.length - 1] < now - 24 * 3600000) windows.delete(k);
+  for (const [k, t] of lastFired) if (t < now - DEDUPE_MS) lastFired.delete(k);
+  if (windows.size > MAX_STATE_KEYS) windows.clear();
+  if (lastFired.size > MAX_STATE_KEYS) lastFired.clear();
 }
 
 function buildMessage(rule, cond, ev, windowInfo) {
@@ -90,29 +117,35 @@ function deliverEmail(alertId, rule, message) {
   );
 }
 
-// Evaluate all enabled rules against one just-inserted event.
+const insertAlert = db.prepare(
+  `INSERT INTO alerts (rule_id, rule_name, ts, severity, message, event_ref) VALUES (?, ?, ?, ?, ?, ?)`);
+
+// Evaluate all enabled rules against one just-inserted event. Pure in-memory
+// matching and windowing — the only DB write is the rare alert insert.
 // `quiet` skips email delivery (used when backfilling demo data).
 function evaluateEvent(ev, { quiet = false } = {}) {
-  const rules = db.prepare('SELECT * FROM alert_rules WHERE enabled = 1').all();
+  const tsMs = new Date(ev.ts).getTime();
   const fired = [];
-  for (const rule of rules) {
-    let cond;
-    try { cond = JSON.parse(rule.conditions); } catch { continue; }
+  for (const rule of getRules()) {
+    const cond = rule.cond;
     if (!ruleMatches(cond, ev)) continue;
 
-    // Per-event rules fire on every matching event; threshold rules fire once
-    // per rule+subject within the dedupe window.
+    // Threshold rules fire once per group value within the window; per-event
+    // rules fire once per (action, subject) within the dedupe window.
     let windowInfo = null;
+    let dedupeKey;
     if (cond.threshold && cond.threshold.count > 1) {
-      windowInfo = windowCount(cond, ev);
+      windowInfo = windowHit(rule, ev, tsMs);
       if (windowInfo.count < cond.threshold.count) continue;
-      if (recentlyFired(rule.id, `"${windowInfo.key}"`, ev.ts)) continue;
+      dedupeKey = windowInfo.dedupeKey;
+    } else {
+      dedupeKey = rule.id + SEP + ev.action + SEP + (ev.target || ev.actor || '');
     }
+    if (firedRecently(dedupeKey, tsMs)) continue;
+    lastFired.set(dedupeKey, tsMs);
 
     const message = buildMessage(rule, cond, ev, windowInfo);
-    const res = db.prepare(
-      `INSERT INTO alerts (rule_id, rule_name, ts, severity, message, event_ref) VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(rule.id, rule.name, ev.ts, rule.severity, message, ev.id || null);
+    const res = insertAlert.run(rule.id, rule.name, ev.ts, rule.severity, message, ev.id || null);
     fired.push({ id: Number(res.lastInsertRowid), rule: rule.name, message });
     if (!quiet) deliverEmail(Number(res.lastInsertRowid), rule, message);
   }
@@ -198,4 +231,4 @@ function ensureBuiltinRules() {
   }
 }
 
-module.exports = { evaluateEvent, ensureBuiltinRules };
+module.exports = { evaluateEvent, ensureBuiltinRules, invalidateRules, pruneAlertState };

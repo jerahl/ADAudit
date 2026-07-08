@@ -118,6 +118,12 @@ INGEST_KEY=${INGEST_KEY}
 # Behind the bundled nginx TLS proxy: trust forwarded headers and require https.
 ADAUDIT_TRUST_PROXY=1
 ADAUDIT_REQUIRE_HTTPS=1
+# Retention: keep this many days of raw events (0 = keep forever). Rollups used
+# by dashboards are kept far longer, so historical charts survive pruning.
+ADAUDIT_RETENTION_DAYS=90
+ADAUDIT_ROLLUP_RETENTION_DAYS=731
+# Page cache in KB (larger = more of the hot indexes stay in RAM).
+ADAUDIT_CACHE_KB=131072
 EOF
     chown root:"$APP_USER" "$ENV_FILE"
     chmod 640 "$ENV_FILE"

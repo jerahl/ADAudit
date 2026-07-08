@@ -72,13 +72,38 @@ $EventMap = @{
 $LogonTypes = @{ '2' = 'Interactive'; '3' = 'Network'; '4' = 'Batch'; '5' = 'Service';
                  '7' = 'Unlock'; '8' = 'NetworkCleartext'; '10' = 'RemoteInteractive'; '11' = 'CachedInteractive' }
 
+# A Windows event-log query allows at most ~23 expressions, so a single filter
+# with all 26 mapped IDs (+ the time clause) is an INVALID query — it returns
+# nothing (and, under SilentlyContinue, silently). Split the IDs into chunks and
+# union the results. -ErrorAction Stop surfaces real failures (e.g. access
+# denied) while the benign "no events matched this chunk" case is ignored.
+function Get-MappedEvents {
+    param([datetime] $Since, [int] $Max)
+    $all = @()
+    $idList = @($EventMap.Keys)
+    for ($i = 0; $i -lt $idList.Count; $i += 20) {
+        $chunk = $idList[$i..([Math]::Min($i + 19, $idList.Count - 1))]
+        try {
+            $all += Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = $chunk; StartTime = $Since } `
+                -MaxEvents $Max -ErrorAction Stop
+        } catch {
+            if ($_.Exception.Message -notmatch 'No events were found') {
+                throw ("Failed to read the Security log: $($_.Exception.Message)`n" +
+                    'Run elevated (Administrator) and confirm audit policy is enabled. ' +
+                    'Run this script with -Diagnose to check.')
+            }
+        }
+    }
+    $all
+}
+
 # --- diagnostics: explain WHY the log looks empty, then exit
 if ($Diagnose) {
     Write-Host "Elevated (can read Security log): $(Test-Elevated)"
     try {
         $total = (Get-WinEvent -LogName Security -MaxEvents 1 -ErrorAction Stop).Count
         Write-Host "Security log readable: yes (newest event present: $($total -gt 0))"
-        $recent = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = @($EventMap.Keys); StartTime = (Get-Date).AddHours(-24) } -ErrorAction SilentlyContinue
+        $recent = Get-MappedEvents -Since (Get-Date).AddHours(-24) -Max 5000
         Write-Host "Audited events we map, last 24h: $(@($recent).Count)"
     } catch {
         Write-Host "Security log NOT readable: $($_.Exception.Message)"
@@ -96,24 +121,9 @@ if (Test-Path $BookmarkPath) {
     try { $since = [datetime]::Parse((Get-Content $BookmarkPath -Raw).Trim()) } catch { }
 }
 
-$ids = @($EventMap.Keys)
-# -ErrorAction Stop so a real failure (e.g. access denied) is surfaced instead
-# of masquerading as "No new events". Get-WinEvent raises a specific,
-# non-fatal message when zero events simply match the filter.
-try {
-    $events = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = $ids; StartTime = $since } `
-        -MaxEvents $MaxEvents -ErrorAction Stop
-} catch {
-    if ($_.Exception.Message -match 'No events were found') {
-        Write-Verbose "No new events since $($since.ToString('o'))."
-        return
-    }
-    throw ("Failed to read the Security log: $($_.Exception.Message)`n" +
-        'Run elevated (Administrator) and confirm audit policy is enabled. ' +
-        'Run this script with -Diagnose to check.')
-}
+$events = Get-MappedEvents -Since $since -Max $MaxEvents
 
-if (-not $events) { Write-Verbose 'No new events.'; return }
+if (-not $events) { Write-Verbose "No new events since $($since.ToString('o'))."; return }
 
 function Get-EventDataMap([System.Diagnostics.Eventing.Reader.EventLogRecord] $e) {
     $map = @{}

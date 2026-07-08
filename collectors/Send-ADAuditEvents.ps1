@@ -20,10 +20,25 @@ param(
     [Parameter(Mandatory)] [string] $ServerUrl,
     [string] $ApiKey = '',
     [string] $BookmarkPath = "$env:ProgramData\ADAuditPro\bookmark.txt",
-    [int] $MaxEvents = 2000
+    [int] $MaxEvents = 2000,
+    # How far back to look on the very first run (no bookmark yet). Raise it to
+    # backfill history for testing, e.g. -InitialLookbackMinutes 1440 for a day.
+    [int] $InitialLookbackMinutes = 15,
+    # Print environment diagnostics (elevation, audit policy, event counts) and exit.
+    [switch] $Diagnose
 )
 
 $ErrorActionPreference = 'Stop'
+
+function Test-Elevated {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+if (-not (Test-Elevated)) {
+    Write-Warning 'Not running elevated. Reading the Security log requires Administrator (or membership in the "Event Log Readers" group). Events will likely appear as "No new events" until this runs elevated.'
+}
 
 # Map Windows Security event IDs -> AD Audit Pro categories/actions
 $EventMap = @{
@@ -57,16 +72,46 @@ $EventMap = @{
 $LogonTypes = @{ '2' = 'Interactive'; '3' = 'Network'; '4' = 'Batch'; '5' = 'Service';
                  '7' = 'Unlock'; '8' = 'NetworkCleartext'; '10' = 'RemoteInteractive'; '11' = 'CachedInteractive' }
 
+# --- diagnostics: explain WHY the log looks empty, then exit
+if ($Diagnose) {
+    Write-Host "Elevated (can read Security log): $(Test-Elevated)"
+    try {
+        $total = (Get-WinEvent -LogName Security -MaxEvents 1 -ErrorAction Stop).Count
+        Write-Host "Security log readable: yes (newest event present: $($total -gt 0))"
+        $recent = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = @($EventMap.Keys); StartTime = (Get-Date).AddHours(-24) } -ErrorAction SilentlyContinue
+        Write-Host "Audited events we map, last 24h: $(@($recent).Count)"
+    } catch {
+        Write-Host "Security log NOT readable: $($_.Exception.Message)"
+    }
+    Write-Host "`nAudit policy (need Success/Failure on Logon, Account Management, DS Access):"
+    & auditpol /get /category:* 2>$null |
+        Select-String -Pattern 'Logon|Logoff|User Account|Computer Account|Security Group|Directory Service'
+    return
+}
+
 # --- bookmark: only forward events newer than the last run
 New-Item -ItemType Directory -Path (Split-Path $BookmarkPath) -Force | Out-Null
-$since = (Get-Date).AddMinutes(-15)
+$since = (Get-Date).AddMinutes(-$InitialLookbackMinutes)
 if (Test-Path $BookmarkPath) {
     try { $since = [datetime]::Parse((Get-Content $BookmarkPath -Raw).Trim()) } catch { }
 }
 
 $ids = @($EventMap.Keys)
-$events = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = $ids; StartTime = $since } `
-    -MaxEvents $MaxEvents -ErrorAction SilentlyContinue
+# -ErrorAction Stop so a real failure (e.g. access denied) is surfaced instead
+# of masquerading as "No new events". Get-WinEvent raises a specific,
+# non-fatal message when zero events simply match the filter.
+try {
+    $events = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = $ids; StartTime = $since } `
+        -MaxEvents $MaxEvents -ErrorAction Stop
+} catch {
+    if ($_.Exception.Message -match 'No events were found') {
+        Write-Verbose "No new events since $($since.ToString('o'))."
+        return
+    }
+    throw ("Failed to read the Security log: $($_.Exception.Message)`n" +
+        'Run elevated (Administrator) and confirm audit policy is enabled. ' +
+        'Run this script with -Diagnose to check.')
+}
 
 if (-not $events) { Write-Verbose 'No new events.'; return }
 
